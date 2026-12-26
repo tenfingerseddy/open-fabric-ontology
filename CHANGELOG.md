@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.4.21 (2026-12-27)
+
+- Fixed cross-platform cache and credential directory resolution (`src/cache.rs`, `src/auth.rs`): `app_cache_dir` now honors `XDG_CACHE_HOME`, Windows `LOCALAPPDATA` / `USERPROFILE`, Unix `HOME`, and OS temp dir fallback instead of falling back to `"."` when `HOME` is unset on Windows (preventing `tokens.json` and `index.db` from landing inside a user's current working folder or Git repository).
+- Hardened live Entra authentication (`src/auth.rs`): added Windows `az.cmd` fallback for Azure CLI token acquisition, moved `az` subprocess execution into `tokio::task::spawn_blocking` so it never blocks async worker threads, added a single-flight `refresh_lock` mutex around `token()` to stop thundering-herd refresh storms under concurrent batches, and switched `save_disk_store` to atomic temp-file writes created with `0600` permissions before writing bytes on Unix.
+
 ## v1.4.20 (2026-12-27)
 
 - Closed the last two raw `.additive` safety bypasses in `validate_readonly_dax` (`src/dax.rs`) and `draft_from_models` (`src/ontology.rs`) by unifying both onto `is_measure_additive`: cached models with hidden DAX expressions (such as percentile measures like `Refresh Duration P50 Seconds` and distinct-count measures like `# Customers`) now block illegal `SUM` and `SUMX` queries (including unquoted `SUM(Table[Measure])`) with zero Fabric HTTP calls and get marked `"additivity": "non_additive"` with `blockedOps: ["sum", "driver_share"]` in auto-drafted and published ontologies.

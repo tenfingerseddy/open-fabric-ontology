@@ -37,6 +37,7 @@ struct DiskTokenStore {
 pub struct AuthProvider {
     http: Client,
     mem: Arc<RwLock<HashMap<String, CachedToken>>>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
     static_user_hash: Option<String>,
 }
 
@@ -45,6 +46,7 @@ impl AuthProvider {
         Self {
             http,
             mem: Arc::new(RwLock::new(HashMap::new())),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             static_user_hash: None,
         }
     }
@@ -63,6 +65,7 @@ impl AuthProvider {
         Self {
             http,
             mem: Arc::new(RwLock::new(map)),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             static_user_hash: Some(sha256_hex(user_id)),
         }
     }
@@ -82,6 +85,19 @@ impl AuthProvider {
             let guard = self.mem.read().await;
             if let Some(t) = guard.get(resource) {
                 if t.expires_at > now.saturating_add(300) {
+                    return Ok(t.access_token.clone());
+                }
+            }
+        }
+
+        // Single-flight refresh lock prevents thundering-herd `az` / Entra token storms when
+        // concurrent batch queries or sidecar requests observe a cold or expiring token.
+        let _refresh_guard = self.refresh_lock.lock().await;
+        let now2 = now_unix();
+        {
+            let guard = self.mem.read().await;
+            if let Some(t) = guard.get(resource) {
+                if t.expires_at > now2.saturating_add(300) {
                     return Ok(t.access_token.clone());
                 }
             }
@@ -147,8 +163,11 @@ impl AuthProvider {
             return Ok(tok);
         }
 
-        // 4. Existing `az login` session (honors AZURE_CONFIG_DIR)
-        self.acquire_az_cli(resource)
+        // 4. Existing `az login` session (honors AZURE_CONFIG_DIR; runs off async worker threads)
+        let res_owned = resource.to_string();
+        tokio::task::spawn_blocking(move || acquire_az_cli_blocking(&res_owned))
+            .await
+            .context("az CLI token task failed")?
     }
 
     async fn acquire_service_principal(
@@ -349,37 +368,46 @@ impl AuthProvider {
         })
     }
 
-    fn acquire_az_cli(&self, resource: &str) -> Result<CachedToken> {
-        let out = Command::new("az")
-            .args([
-                "account",
-                "get-access-token",
-                "--resource",
-                resource,
-                "--query",
-                "accessToken",
-                "-o",
-                "tsv",
-            ])
-            .output()
-            .context("Failed to run `az`. Run `open-fabric-ontology login` or set FABRIC_CLIENT_ID/SECRET/TENANT_ID.")?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            bail!(
-                "Not signed in to Fabric ({}). Run `open-fabric-ontology login` or `az login`.",
-                err.lines().next().unwrap_or("az failed")
-            );
-        }
-        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if raw.is_empty() {
-            bail!("Empty token returned by az CLI");
-        }
-        let tok = token_from_raw(&raw);
-        let mut store = load_disk_store().unwrap_or_default();
-        store.tokens.insert(resource.to_string(), tok.clone());
-        let _ = save_disk_store(&store);
-        Ok(tok)
+}
+
+fn acquire_az_cli_blocking(resource: &str) -> Result<CachedToken> {
+    let args = [
+        "account",
+        "get-access-token",
+        "--resource",
+        resource,
+        "--query",
+        "accessToken",
+        "-o",
+        "tsv",
+    ];
+    #[cfg(windows)]
+    let out = Command::new("az.cmd")
+        .args(args)
+        .output()
+        .or_else(|_| Command::new("az").args(args).output())
+        .context("Failed to run `az`. Run `open-fabric-ontology login` or set FABRIC_CLIENT_ID/SECRET/TENANT_ID.")?;
+    #[cfg(not(windows))]
+    let out = Command::new("az")
+        .args(args)
+        .output()
+        .context("Failed to run `az`. Run `open-fabric-ontology login` or set FABRIC_CLIENT_ID/SECRET/TENANT_ID.")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "Not signed in to Fabric ({}). Run `open-fabric-ontology login` or `az login`.",
+            err.lines().next().unwrap_or("az failed")
+        );
     }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        bail!("Empty token returned by az CLI");
+    }
+    let tok = token_from_raw(&raw);
+    let mut store = load_disk_store().unwrap_or_default();
+    store.tokens.insert(resource.to_string(), tok.clone());
+    let _ = save_disk_store(&store);
+    Ok(tok)
 }
 
 fn token_from_raw(raw: &str) -> CachedToken {
@@ -428,11 +456,7 @@ fn jwt_claim_identity(tok: &str) -> Option<String> {
 }
 
 fn token_store_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home)
-        .join(".cache")
-        .join("open-fabric-ontology")
-        .join("tokens.json")
+    crate::cache::app_cache_dir().join("tokens.json")
 }
 
 fn load_disk_store() -> Option<DiskTokenStore> {
@@ -445,11 +469,25 @@ fn save_disk_store(store: &DiskTokenStore) -> Result<()> {
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&p, serde_json::to_string_pretty(store)?)?;
+    let payload = serde_json::to_string_pretty(store)?;
+    let tmp = p.with_extension(format!("json.tmp-{}", std::process::id()));
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(payload.as_bytes())?;
+        f.sync_all()?;
     }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, payload.as_bytes())?;
+    }
+    std::fs::rename(&tmp, &p)?;
     Ok(())
 }

@@ -654,12 +654,47 @@ impl LocalCache {
     }
 }
 
+/// Cross-platform cache directory resolver (Linux `XDG_CACHE_HOME`, Windows `LOCALAPPDATA` /
+/// `USERPROFILE`, macOS/Unix `HOME`, falling back to OS temp dir so credentials never land in `.`).
+pub fn resolve_cache_dir(
+    xdg: Option<&str>,
+    local_app_data: Option<&str>,
+    home: Option<&str>,
+    user_profile: Option<&str>,
+) -> std::path::PathBuf {
+    fn non_empty(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|s| !s.is_empty())
+    }
+    if let Some(d) = non_empty(xdg) {
+        return std::path::PathBuf::from(d).join("open-fabric-ontology");
+    }
+    if let Some(d) = non_empty(local_app_data) {
+        return std::path::PathBuf::from(d).join("open-fabric-ontology");
+    }
+    if let Some(d) = non_empty(home) {
+        return std::path::PathBuf::from(d)
+            .join(".cache")
+            .join("open-fabric-ontology");
+    }
+    if let Some(d) = non_empty(user_profile) {
+        return std::path::PathBuf::from(d)
+            .join(".cache")
+            .join("open-fabric-ontology");
+    }
+    std::env::temp_dir().join("open-fabric-ontology")
+}
+
+pub fn app_cache_dir() -> std::path::PathBuf {
+    resolve_cache_dir(
+        std::env::var("XDG_CACHE_HOME").ok().as_deref(),
+        std::env::var("LOCALAPPDATA").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+        std::env::var("USERPROFILE").ok().as_deref(),
+    )
+}
+
 pub fn default_cache_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    std::path::PathBuf::from(home)
-        .join(".cache")
-        .join("open-fabric-ontology")
-        .join("index.db")
+    app_cache_dir().join("index.db")
 }
 
 pub fn shared_cache(path: Option<&Path>) -> Result<Arc<LocalCache>> {

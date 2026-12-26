@@ -5727,4 +5727,30 @@ async fn regression_live_discover_and_explain_hardening() {
     let p50_metric = safety_ont.metrics.iter().find(|m| m.name == "Refresh Duration P50 Seconds").unwrap();
     assert_eq!(p50_metric.safety.additivity, "non_additive");
     assert!(p50_metric.safety.blocked_ops.contains(&"sum".to_string()));
+
+    // 38. Cross-platform cache_dir honors XDG_CACHE_HOME, Windows LOCALAPPDATA / USERPROFILE, Unix HOME,
+    // and never falls back to current working directory "." where tokens.json could leak into a repo
+    use open_fabric_ontology::cache::resolve_cache_dir;
+    assert_eq!(
+        resolve_cache_dir(Some("/xdg/cache"), None, Some("/home/u"), None),
+        std::path::PathBuf::from("/xdg/cache/open-fabric-ontology")
+    );
+    assert_eq!(
+        resolve_cache_dir(None, Some("C:\\Users\\Ada\\AppData\\Local"), None, Some("C:\\Users\\Ada")),
+        std::path::PathBuf::from("C:\\Users\\Ada\\AppData\\Local").join("open-fabric-ontology")
+    );
+    assert_eq!(
+        resolve_cache_dir(None, None, None, Some("C:\\Users\\Ada")),
+        std::path::PathBuf::from("C:\\Users\\Ada").join(".cache").join("open-fabric-ontology")
+    );
+    assert_eq!(
+        resolve_cache_dir(None, None, Some("/home/ada"), None),
+        std::path::PathBuf::from("/home/ada/.cache/open-fabric-ontology")
+    );
+    let fallback_dir = resolve_cache_dir(None, None, None, None);
+    assert!(
+        fallback_dir.as_path() != std::path::Path::new("./.cache/open-fabric-ontology")
+            && fallback_dir.ends_with("open-fabric-ontology"),
+        "fallback cache dir must use OS temp dir, never cwd '.' (got: {fallback_dir:?})"
+    );
 }
