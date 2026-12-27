@@ -323,14 +323,39 @@ impl FabricClient {
         Ok(out)
     }
 
-    /// Fetch full live model metadata via 4 concurrent `INFO.VIEW.*` DMV queries + refresh generation.
+    /// Fetch full live model metadata via a single fused `UNION(SELECTCOLUMNS(INFO.VIEW.*))`
+    /// DMV query (cutting `executeQueries` HTTP calls by 75% and avoiding Power BI 120 req/min
+    /// throttling), falling back transparently to 4 parallel `INFO.VIEW.*` queries if a model or
+    /// host rejects the combined statement.
     pub async fn fetch_model_schema(&self, m: &SemanticModelRef) -> Result<ModelSchema> {
-        let (t_res, c_res, m_res, r_res, refresh_gen) = tokio::join!(
+        let (combined_res, refresh_gen) = tokio::join!(
+            self.execute_dax(&m.workspace_id, &m.id, COMBINED_INFO_VIEW_DAX),
+            self.get_refresh_generation(&m.workspace_id, &m.id),
+        );
+
+        if let Ok(rows) = combined_res {
+            if let Some((tables, columns, measures, relationships)) =
+                parse_combined_info_view_rows(&rows)
+            {
+                return Ok(ModelSchema {
+                    workspace_id: m.workspace_id.clone(),
+                    workspace_name: m.workspace_name.clone(),
+                    model_id: m.id.clone(),
+                    model_name: m.display_name.clone(),
+                    refresh_gen,
+                    tables,
+                    columns,
+                    measures,
+                    relationships,
+                });
+            }
+        }
+
+        let (t_res, c_res, m_res, r_res) = tokio::join!(
             self.execute_dax(&m.workspace_id, &m.id, "EVALUATE INFO.VIEW.TABLES()"),
             self.execute_dax(&m.workspace_id, &m.id, "EVALUATE INFO.VIEW.COLUMNS()"),
             self.execute_dax(&m.workspace_id, &m.id, "EVALUATE INFO.VIEW.MEASURES()"),
             self.execute_dax(&m.workspace_id, &m.id, "EVALUATE INFO.VIEW.RELATIONSHIPS()"),
-            self.get_refresh_generation(&m.workspace_id, &m.id),
         );
 
         let tables: Vec<TableMeta> = t_res?
@@ -425,6 +450,131 @@ impl FabricClient {
             relationships,
         })
     }
+}
+
+/// Single-call fused DMV query that retrieves TABLES, COLUMNS, MEASURES, and RELATIONSHIPS in
+/// one Power BI `executeQueries` HTTP call (75% fewer calls than 4 separate INFO.VIEW.* requests).
+pub const COMBINED_INFO_VIEW_DAX: &str = "\
+EVALUATE UNION(\
+SELECTCOLUMNS(INFO.VIEW.TABLES(),\"K\",\"T\",\"A\",\"\"&[Name],\"B\",\"\"&[Description],\"C\",IF([IsHidden],\"1\",\"0\"),\"D\",\"\",\"E\",\"\",\"F\",\"\",\"G\",\"\"),\
+SELECTCOLUMNS(INFO.VIEW.COLUMNS(),\"K\",\"C\",\"A\",\"\"&[Table],\"B\",\"\"&[Name],\"C\",\"\"&[DataType],\"D\",\"\"&[Description],\"E\",IF([IsHidden],\"1\",\"0\"),\"F\",IF([IsKey],\"1\",\"0\"),\"G\",\"\"),\
+SELECTCOLUMNS(INFO.VIEW.MEASURES(),\"K\",\"M\",\"A\",\"\"&[Table],\"B\",\"\"&[Name],\"C\",\"\"&[Expression],\"D\",\"\"&[FormatString],\"E\",\"\"&[Description],\"F\",\"\"&[DisplayFolder],\"G\",IF([IsHidden],\"1\",\"0\")),\
+SELECTCOLUMNS(INFO.VIEW.RELATIONSHIPS(),\"K\",\"R\",\"A\",\"\"&[FromTable],\"B\",\"\"&[FromColumn],\"C\",\"\"&[ToTable],\"D\",\"\"&[ToColumn],\"E\",IF(ISBLANK([IsActive]),\"1\",IF([IsActive],\"1\",\"0\")),\"F\",\"\"&[CrossFilteringBehavior],\"G\",\"\")\
+)";
+
+pub type ParsedSchemaParts = (
+    Vec<TableMeta>,
+    Vec<ColumnMeta>,
+    Vec<MeasureMeta>,
+    Vec<RelationshipMeta>,
+);
+
+/// Parse normalized rows returned by `COMBINED_INFO_VIEW_DAX` into model metadata vectors.
+/// Returns `None` if the response did not contain `K` discriminator rows (triggering 4-call fallback).
+pub fn parse_combined_info_view_rows(rows: &[Map<String, Value>]) -> Option<ParsedSchemaParts> {
+    let mut saw_kind = false;
+    let mut tables = Vec::new();
+    let mut columns = Vec::new();
+    let mut measures = Vec::new();
+    let mut relationships = Vec::new();
+
+    for r in rows {
+        match r.get("K").and_then(|v| v.as_str()) {
+            Some("T") => {
+                saw_kind = true;
+                let name = str_field(r, &["A"]).unwrap_or_default();
+                if !name.is_empty() {
+                    tables.push(TableMeta {
+                        name,
+                        description: str_field(r, &["B"]).unwrap_or_default(),
+                        is_hidden: str_flag(r, "C"),
+                    });
+                }
+            }
+            Some("C") => {
+                saw_kind = true;
+                let table = str_field(r, &["A"]).unwrap_or_default();
+                let name = str_field(r, &["B"]).unwrap_or_default();
+                if !table.is_empty() && !name.is_empty() {
+                    let data_type = str_field(r, &["C"])
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "String".to_string());
+                    columns.push(ColumnMeta {
+                        table,
+                        name,
+                        data_type,
+                        description: str_field(r, &["D"]).unwrap_or_default(),
+                        is_hidden: str_flag(r, "E"),
+                        is_key: str_flag(r, "F"),
+                    });
+                }
+            }
+            Some("M") => {
+                saw_kind = true;
+                let table = str_field(r, &["A"]).unwrap_or_default();
+                let name = str_field(r, &["B"]).unwrap_or_default();
+                if !table.is_empty() && !name.is_empty() {
+                    let expression = str_field(r, &["C"]).unwrap_or_default();
+                    let format_string = str_field(r, &["D"]).unwrap_or_default();
+                    let description = str_field(r, &["E"]).unwrap_or_default();
+                    let additive = !crate::dax::is_non_additive_with_desc(
+                        &name,
+                        &expression,
+                        &format_string,
+                        &description,
+                    );
+                    measures.push(MeasureMeta {
+                        table,
+                        name,
+                        expression,
+                        format_string,
+                        description,
+                        display_folder: str_field(r, &["F"]).unwrap_or_default(),
+                        is_hidden: str_flag(r, "G"),
+                        additive,
+                    });
+                }
+            }
+            Some("R") => {
+                saw_kind = true;
+                let from_table = str_field(r, &["A"]).unwrap_or_default();
+                let from_column = str_field(r, &["B"]).unwrap_or_default();
+                let to_table = str_field(r, &["C"]).unwrap_or_default();
+                let to_column = str_field(r, &["D"]).unwrap_or_default();
+                if !from_table.is_empty()
+                    && !from_column.is_empty()
+                    && !to_table.is_empty()
+                    && !to_column.is_empty()
+                {
+                    let is_active = str_field(r, &["E"]).map(|s| s != "0").unwrap_or(true);
+                    let cross_filtering = str_field(r, &["F"])
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "OneDirection".to_string());
+                    relationships.push(RelationshipMeta {
+                        from_table,
+                        from_column,
+                        to_table,
+                        to_column,
+                        is_active,
+                        cross_filtering,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_kind || (tables.is_empty() && measures.is_empty()) {
+        return None;
+    }
+    Some((tables, columns, measures, relationships))
+}
+
+fn str_flag(row: &Map<String, Value>, key: &str) -> bool {
+    row.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
 }
 
 fn str_field(row: &Map<String, Value>, keys: &[&str]) -> Option<String> {

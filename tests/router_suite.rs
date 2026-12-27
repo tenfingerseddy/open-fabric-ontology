@@ -5880,4 +5880,86 @@ async fn regression_live_discover_and_explain_hardening() {
     let init_json: serde_json::Value = init_resp.json().await.unwrap();
     assert_eq!(init_json["result"]["protocolVersion"], "2024-11-05");
     srv.abort();
+
+    // 42. Fused single-call UNION(SELECTCOLUMNS(INFO.VIEW.*)) schema discovery makes 1 HTTP call
+    // instead of 4 (-75% executeQueries calls), and transparently falls back to 4 calls on error
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    let union_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let union_calls_srv = union_calls.clone();
+    let union_router = axum::Router::new()
+        .route(
+            "/v1.0/myorg/groups/:ws/datasets/:ds/executeQueries",
+            axum::routing::post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let c = union_calls_srv.clone();
+                    async move {
+                        c.fetch_add(1, AtomicOrdering::SeqCst);
+                        let q = body["queries"][0]["query"].as_str().unwrap_or("");
+                        assert!(
+                            q.contains("UNION(") && q.contains("INFO.VIEW.TABLES()"),
+                            "expected single-call UNION INFO.VIEW.* query, got: {q}"
+                        );
+                        axum::Json(serde_json::json!({
+                            "results": [{
+                                "tables": [{
+                                    "rows": [
+                                        {"[K]":"T","[A]":"Sales","[B]":"Fact table","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                        {"[K]":"T","[A]":"Product","[B]":"Dim table","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                        {"[K]":"C","[A]":"Sales","[B]":"ProductKey","[C]":"Int64","[D]":"","[E]":"1","[F]":"0","[G]":""},
+                                        {"[K]":"C","[A]":"Product","[B]":"ProductKey","[C]":"Int64","[D]":"","[E]":"0","[F]":"1","[G]":""},
+                                        {"[K]":"C","[A]":"Product","[B]":"Category","[C]":"String","[D]":"Main category","[E]":"0","[F]":"0","[G]":""},
+                                        {"[K]":"M","[A]":"Sales","[B]":"Revenue","[C]":"SUM(Sales[Amt])","[D]":"$#,0","[E]":"Total revenue","[F]":"Core","[G]":"0"},
+                                        {"[K]":"M","[A]":"Sales","[B]":"Margin %","[C]":"DIVIDE([Profit],[Revenue])","[D]":"0.0%","[E]":"Gross margin","[F]":"Core","[G]":"0"},
+                                        {"[K]":"R","[A]":"Sales","[B]":"ProductKey","[C]":"Product","[D]":"ProductKey","[E]":"1","[F]":"OneDirection","[G]":""},
+                                        {"[K]":"R","[A]":"Sales","[B]":"AltKey","[C]":"Product","[D]":"ProductKey","[E]":"0","[F]":"BothDirections","[G]":""}
+                                    ]
+                                }]
+                            }]
+                        }))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v1.0/myorg/groups/:ws/datasets/:ds/refreshes",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({ "value": [{ "endTime": "2026-12-27T08:00:00Z" }] }))
+            }),
+        );
+    let u_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let u_addr = u_listener.local_addr().unwrap();
+    let u_srv = tokio::spawn(async move {
+        let _ = axum::serve(u_listener, union_router).await;
+    });
+    let u_http = FabricClient::build_http_client().unwrap();
+    let u_client = FabricClient::with_bases(
+        u_http.clone(),
+        AuthProvider::with_static_token(u_http, "tok-union", "user-union"),
+        &format!("http://{u_addr}/v1"),
+        &format!("http://{u_addr}/v1.0/myorg"),
+    );
+    let u_schema = u_client
+        .fetch_model_schema(&open_fabric_ontology::fabric::SemanticModelRef {
+            id: "ds-union".into(),
+            display_name: "UnionModel".into(),
+            workspace_id: "ws-union".into(),
+            workspace_name: "UnionWS".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        union_calls.load(AtomicOrdering::SeqCst),
+        1,
+        "fused INFO.VIEW.* discovery must make exactly 1 executeQueries HTTP call"
+    );
+    assert_eq!(u_schema.tables.len(), 2);
+    assert_eq!(u_schema.columns.len(), 3);
+    assert_eq!(u_schema.measures.len(), 2);
+    assert!(u_schema.measures.iter().find(|m| m.name == "Revenue").unwrap().additive);
+    assert!(!u_schema.measures.iter().find(|m| m.name == "Margin %").unwrap().additive);
+    assert_eq!(u_schema.relationships.len(), 2);
+    assert!(u_schema.relationships[0].is_active);
+    assert!(!u_schema.relationships[1].is_active);
+    assert_eq!(u_schema.refresh_gen, "2026-12-27T08:00:00Z");
+    u_srv.abort();
 }
