@@ -2,22 +2,46 @@
 """Generic live Microsoft Fabric speed & fidelity benchmark for open-fabric-ontology.
 
 Run against ANY live Fabric workspace to measure:
-1. Cold vs warm cross-workspace discovery (SQLite FTS5 vs serial REST)
+1. Cold vs warm cross-workspace discovery (single-call fused INFO.VIEW.* + SQLite FTS5 vs serial REST)
 2. Multi-metric same-grain DAX fusion (N queries -> 1 HTTP call)
-3. Parallel multi-model dashboard batching vs serial REST
-4. Row-cap fidelity (> 200 rows vs Fabric IQ MCP's documented 200-row cap)
-5. Pre-flight typo & illegal ratio SUM/SUMX refusal latency (0 Fabric calls)
+3. Single-shot parallel top-drivers `explain` (cold vs warm)
+4. Pre-flight typo & illegal ratio SUM/SUMX refusal latency (0 Fabric calls)
 
-Zero hardcoded tenant, workspace, or model names.
+Zero hardcoded tenant, workspace, or model names. Works on Linux, macOS, and Windows.
 """
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
 import urllib.request
 from pathlib import Path
+
+
+def resolve_cache_db() -> Path:
+    """Match src/cache.rs cross-platform cache directory resolution."""
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        return Path(xdg) / "open-fabric-ontology" / "index.db"
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            return Path(local_app) / "open-fabric-ontology" / "index.db"
+    return Path.home() / ".cache" / "open-fabric-ontology" / "index.db"
+
+
+def resolve_default_bin() -> str:
+    """Prefer local release build if present, else prebuilt binary on PATH."""
+    exe = "open-fabric-ontology.exe" if os.name == "nt" else "open-fabric-ontology"
+    local = Path("./target/release") / exe
+    if local.exists():
+        return str(local)
+    on_path = shutil.which(exe) or shutil.which("open-fabric-ontology")
+    if on_path:
+        return on_path
+    return str(local)
 
 
 class StdioMcp:
@@ -58,8 +82,9 @@ class StdioMcp:
 
 
 def az_token(resource):
+    az_exe = shutil.which("az.cmd") or shutil.which("az") or "az"
     return subprocess.check_output(
-        ["az", "account", "get-access-token", "--resource", resource, "--query", "accessToken", "-o", "tsv"],
+        [az_exe, "account", "get-access-token", "--resource", resource, "--query", "accessToken", "-o", "tsv"],
         text=True,
     ).strip()
 
@@ -81,7 +106,7 @@ def direct_dax(ws_id, model_id, dax, pbi_tok):
 def main():
     ap = argparse.ArgumentParser(description="Live Fabric speed & fidelity benchmark for open-fabric-ontology")
     ap.add_argument("--workspace", required=True, help="Live Fabric workspace name")
-    ap.add_argument("--bin", default="./target/release/open-fabric-ontology", help="Path to open-fabric-ontology binary")
+    ap.add_argument("--bin", default=resolve_default_bin(), help="Path to open-fabric-ontology binary")
     ap.add_argument("--json-out", help="Optional path to save JSON benchmark results")
     args = ap.parse_args()
 
@@ -106,7 +131,7 @@ def main():
         sys.exit(f"No Semantic Models found in '{args.workspace}'.")
 
     # Start from a clean local cache for honest cold timing
-    cache_db = Path.home() / ".cache/open-fabric-ontology/index.db"
+    cache_db = resolve_cache_db()
     if cache_db.exists():
         cache_db.unlink()
 
@@ -129,14 +154,16 @@ def main():
             "serial_rest_ms": serial_disc_ms,
             "router_cold_ms": cold_disc_ms,
             "router_warm_ms": warm_disc_ms,
+            "speedup_cold_x": round(serial_disc_ms / max(cold_disc_ms, 0.1), 2),
             "speedup_warm_x": round(serial_disc_ms / max(warm_disc_ms, 0.1), 1),
         })
 
-        # Pick richest model with >= 2 measures
+        # Pick richest model with measures
         rich = sorted(disc.get("models", []), key=lambda x: x.get("measure_count", 0), reverse=True)[0]
         m_name = rich["model"]
         m_id = next(m["id"] for m in models if m["displayName"] == m_name)
         m_names = [m["name"] for m in rich.get("measures", [])][:4]
+        add_names = [m["name"] for m in rich.get("measures", []) if m.get("additive", True)]
 
         # 2. Same-grain multi-measure fusion
         if len(m_names) >= 2:
@@ -154,9 +181,23 @@ def main():
                 "router_warm_ms": warm_batch_ms,
                 "fused_calls_saved": fused.get("fused_calls_saved", 0),
                 "speedup_cold_x": round(serial_batch_ms / max(cold_batch_ms, 0.1), 2),
+                "speedup_warm_x": round(serial_batch_ms / max(warm_batch_ms, 0.1), 1),
             })
 
-        # 3. Pre-flight typo + ratio safety (0 Fabric calls!)
+        # 3. Single-shot parallel top-drivers explain
+        if add_names:
+            exp_measure = add_names[0]
+            exp_cold, cold_exp_ms = mcp.call("explain", {"model": m_name, "measure": exp_measure})
+            _, warm_exp_ms = mcp.call("explain", {"model": m_name, "measure": exp_measure})
+            results.append({
+                "workload": f"Single-shot parallel explain ({exp_measure}) on {m_name}",
+                "router_cold_ms": cold_exp_ms,
+                "router_warm_ms": warm_exp_ms,
+                "top_dimension": exp_cold.get("contributors", {}).get("dimension"),
+                "other_dimensions": len(exp_cold.get("contributors", {}).get("other_dimensions", [])),
+            })
+
+        # 4. Pre-flight typo + ratio safety (0 Fabric calls!)
         non_add = [m["name"] for m in rich.get("measures", []) if not m.get("additive", True)]
         r_typo, typo_ms = mcp.call("query", {"model": m_name, "measures": ["__NonExistentMeasure__"]})
         ratio_blocked = None
