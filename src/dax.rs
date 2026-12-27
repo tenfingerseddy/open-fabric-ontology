@@ -774,6 +774,38 @@ pub fn build_fused_explain_dax(
     Ok(format!("EVALUATE\nUNION(\n  {}\n)", branches.join(",\n  ")))
 }
 
+/// Build a single-call `EVALUATE ROW(...)` DAX query for blank-cell leave-one-out diagnosis.
+/// Computes the unfiltered baseline (`__base`) plus up to 6 leave-one-out totals (`__loo_0`..)
+/// in 1 Fabric `executeQueries` HTTP call instead of `1 + N` separate calls.
+pub fn build_blank_loo_dax(
+    schema: &ModelSchema,
+    measure_name: &str,
+    filters: &[FilterSpec],
+) -> Result<String> {
+    if filters.len() < 2 {
+        bail!("Blank leave-one-out fusion requires at least 2 filters.");
+    }
+    let mut cols = vec![format!("\"__base\", [{measure_name}]")];
+    for drop_idx in 0..filters.len().min(6) {
+        let mut f_exprs: Vec<String> = Vec::new();
+        for (i, f) in filters.iter().enumerate() {
+            if i == drop_idx {
+                continue;
+            }
+            if let Some(expr) = build_filter_expr(schema, f)? {
+                f_exprs.push(expr);
+            }
+        }
+        let expr = if f_exprs.is_empty() {
+            format!("[{measure_name}]")
+        } else {
+            format!("CALCULATE([{measure_name}], {})", f_exprs.join(", "))
+        };
+        cols.push(format!("\"__loo_{drop_idx}\", {expr}"));
+    }
+    Ok(format!("EVALUATE ROW({})", cols.join(", ")))
+}
+
 /// Detect shared join keys across live models automatically (zero config).
 pub fn discover_shared_keys(models: &[ModelSchema]) -> BTreeMap<String, Vec<String>> {
     let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();

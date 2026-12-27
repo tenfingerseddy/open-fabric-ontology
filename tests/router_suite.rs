@@ -6132,4 +6132,124 @@ async fn regression_live_discover_and_explain_hardening() {
         .unwrap();
     assert_eq!(exp_calls.load(AtomicOrdering::SeqCst), 2, "warm YoY fused explain must use 0 HTTP calls");
     e_srv.abort();
+
+    // 44. Single-call ROW("__base", ..., "__loo_0", ...) blank diagnosis + zero duplicate cell_spec RTT
+    let blank_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let blank_calls_srv = blank_calls.clone();
+    let blank_router = axum::Router::new()
+        .route(
+            "/v1/workspaces",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "value": [{ "id": "ws-blk-loo", "displayName": "BlankLooWS" }]
+                }))
+            }),
+        )
+        .route(
+            "/v1/workspaces/ws-blk-loo/semanticModels",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "value": [{ "id": "sm-blk-loo", "displayName": "BlankSales" }]
+                }))
+            }),
+        )
+        .route(
+            "/v1.0/myorg/groups/ws-blk-loo/datasets/sm-blk-loo/refreshes",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({ "value": [{ "endTime": "2026-12-28T06:00:00Z" }] }))
+            }),
+        )
+        .route(
+            "/v1.0/myorg/groups/ws-blk-loo/datasets/sm-blk-loo/executeQueries",
+            axum::routing::post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let c = blank_calls_srv.clone();
+                    async move {
+                        let q = body["queries"][0]["query"].as_str().unwrap_or("");
+                        if q.contains("INFO.VIEW.TABLES()") {
+                            return axum::Json(serde_json::json!({
+                                "results": [{
+                                    "tables": [{
+                                        "rows": [
+                                            {"[K]":"T","[A]":"Sales","[B]":"","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                            {"[K]":"T","[A]":"Store","[B]":"","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                            {"[K]":"T","[A]":"Date","[B]":"","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                            {"[K]":"C","[A]":"Sales","[B]":"StoreKey","[C]":"Int64","[D]":"","[E]":"1","[F]":"0","[G]":""},
+                                            {"[K]":"C","[A]":"Sales","[B]":"DateKey","[C]":"Int64","[D]":"","[E]":"1","[F]":"0","[G]":""},
+                                            {"[K]":"C","[A]":"Store","[B]":"StoreKey","[C]":"Int64","[D]":"","[E]":"0","[F]":"1","[G]":""},
+                                            {"[K]":"C","[A]":"Store","[B]":"Region","[C]":"String","[D]":"","[E]":"0","[F]":"0","[G]":""},
+                                            {"[K]":"C","[A]":"Date","[B]":"DateKey","[C]":"Int64","[D]":"","[E]":"0","[F]":"1","[G]":""},
+                                            {"[K]":"C","[A]":"Date","[B]":"Year","[C]":"Int64","[D]":"","[E]":"0","[F]":"0","[G]":""},
+                                            {"[K]":"M","[A]":"Sales","[B]":"Revenue","[C]":"SUM(Sales[Amt])","[D]":"$#,0","[E]":"","[F]":"","[G]":"0"},
+                                            {"[K]":"R","[A]":"Sales","[B]":"StoreKey","[C]":"Store","[D]":"StoreKey","[E]":"1","[F]":"OneDirection","[G]":""},
+                                            {"[K]":"R","[A]":"Sales","[B]":"DateKey","[C]":"Date","[D]":"DateKey","[E]":"1","[F]":"OneDirection","[G]":""}
+                                        ]
+                                    }]
+                                }]
+                            }));
+                        }
+                        c.fetch_add(1, AtomicOrdering::SeqCst);
+                        if q.contains("UNION(") && q.contains("Atlantis") {
+                            return axum::Json(serde_json::json!({ "results": [{ "tables": [{ "rows": [] }] }] }));
+                        }
+                        if q.contains("SUMMARIZE('Store', 'Store'[Region])") {
+                            return axum::Json(serde_json::json!({
+                                "results": [{ "tables": [{ "rows": [{"Store[Region]":"North"},{"Store[Region]":"South"}] }] }]
+                            }));
+                        }
+                        if q.contains("\"__base\"") && q.contains("\"__loo_0\"") && q.contains("\"__loo_1\"") {
+                            return axum::Json(serde_json::json!({
+                                "results": [{
+                                    "tables": [{
+                                        "rows": [{"[__base]": 1000.0, "[__loo_0]": null, "[__loo_1]": 450.0}]
+                                    }]
+                                }]
+                            }));
+                        }
+                        panic!("unexpected duplicate or unfused query during blank diagnosis: {q}");
+                    }
+                },
+            ),
+        );
+    let b_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b_addr = b_listener.local_addr().unwrap();
+    let b_srv = tokio::spawn(async move {
+        let _ = axum::serve(b_listener, blank_router).await;
+    });
+    let b_http = FabricClient::build_http_client().unwrap();
+    let b_client = FabricClient::with_bases(
+        b_http.clone(),
+        AuthProvider::with_static_token(b_http, "tok-blk-loo", "user-blk-loo"),
+        &format!("http://{b_addr}/v1"),
+        &format!("http://{b_addr}/v1.0/myorg"),
+    );
+    let b_tmp = tempfile::tempdir().unwrap();
+    let b_cache = std::sync::Arc::new(LocalCache::open(&b_tmp.path().join("blk_loo.db")).unwrap());
+    let b_eng = RouterEngine::new(b_client, b_cache, Some("BlankLooWS".into()));
+    b_eng.discover(None, None, true).await.unwrap();
+    let blk_res = b_eng
+        .explain(
+            "BlankSales",
+            "Revenue",
+            vec![
+                FilterSpec { column: "Date[Year]".into(), values: vec!["2025".into()], op: "is".into() },
+                FilterSpec { column: "Store[Region]".into(), values: vec!["Atlantis".into()], op: "is".into() },
+            ],
+            vec![],
+            None,
+            5,
+        )
+        .await
+        .unwrap();
+    // Exactly 3 calls total: 1 fused UNION (blank) + 1 peek(Store[Region]) + 1 fused ROW(__base, __loo_0, __loo_1)
+    assert_eq!(
+        blank_calls.load(AtomicOrdering::SeqCst),
+        3,
+        "blank diagnosis must use exactly 3 HTTP calls (no duplicate cell_spec and 1 fused ROW LOO)"
+    );
+    assert_eq!(blk_res["value"], serde_json::Value::Null);
+    assert_eq!(blk_res["culprit_filters"][0]["column"], "Store[Region]");
+    assert_eq!(blk_res["culprit_filters"][0]["restored_value"], 450.0);
+    assert_eq!(blk_res["culprit_filters"][0]["valid_values"], serde_json::json!(["North", "South"]));
+    b_srv.abort();
 }

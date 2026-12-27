@@ -1486,52 +1486,46 @@ impl RouterEngine {
         };
 
         let dax_hash = sha256_hex(&dax);
-        let (rows, from_qcache) = if let Some(cached_rows) =
-            self.cache
-                .get_query_rows(&user_hash, &schema.model_id, &schema.refresh_gen, &dax_hash)
-        {
-            (cached_rows, true)
-        } else {
-            let fetched = self
-                .fabric
-                .execute_dax(&schema.workspace_id, &schema.model_id, &dax)
-                .await?;
-            let _ = self.cache.put_query_rows(
+        let col_dt_str = schema
+            .columns
+            .iter()
+            .find(|c| c.table.eq_ignore_ascii_case(&canon_table) && c.name.eq_ignore_ascii_case(&canon_col))
+            .map(|c| c.data_type.as_str())
+            .unwrap_or("String");
+        let bounds_dax = format!(
+            "EVALUATE ROW(\"min\", MIN({qt}[{canon_col}]), \"max\", MAX({qt}[{canon_col}]), \"distinct_count\", DISTINCTCOUNT({qt}[{canon_col}]))"
+        );
+        let b_hash = sha256_hex(&bounds_dax);
+        let speculative_bounds = include_full_bounds
+            && !pushed_search
+            && !is_bool_col
+            && likely_high_cardinality_column(&canon_col, col_dt_str);
+
+        let fetch_main = async {
+            if let Some(cached_rows) = self.cache.get_query_rows(
                 &user_hash,
                 &schema.model_id,
                 &schema.refresh_gen,
                 &dax_hash,
-                &fetched,
-            );
-            (fetched, false)
-        };
-
-        let mut values: Vec<Value> = Vec::with_capacity(rows.len());
-        let mut null_count = 0usize;
-        for r in &rows {
-            let v = r.values().next().cloned().unwrap_or(Value::Null);
-            if v.is_null() {
-                null_count += 1;
+            ) {
+                Ok((cached_rows, true))
             } else {
-                values.push(v);
+                let fetched = self
+                    .fabric
+                    .execute_dax(&schema.workspace_id, &schema.model_id, &dax)
+                    .await?;
+                let _ = self.cache.put_query_rows(
+                    &user_hash,
+                    &schema.model_id,
+                    &schema.refresh_gen,
+                    &dax_hash,
+                    &fetched,
+                );
+                Ok::<_, anyhow::Error>((fetched, false))
             }
-        }
-        sort_peek_values(&mut values);
-        let truncated = rows.len() >= cap;
-
-        let mut col_min = values.first().cloned().unwrap_or(Value::Null);
-        let mut col_max = values.last().cloned().unwrap_or(Value::Null);
-        let mut total_distinct_count: Option<u64> = None;
-
-        // When a non-search peek is truncated (e.g. Date[Date] or high-cardinality City),
-        // fetch exact full-column min, max, and distinct_count once (cached in dim_cache)
-        // so date/numeric ranges are never truncated to the TOPN sample window.
-        if include_full_bounds && truncated && !pushed_search && !is_bool_col {
-            let bounds_dax = format!(
-                "EVALUATE ROW(\"min\", MIN({qt}[{canon_col}]), \"max\", MAX({qt}[{canon_col}]), \"distinct_count\", DISTINCTCOUNT({qt}[{canon_col}]))"
-            );
-            let b_hash = sha256_hex(&bounds_dax);
-            let b_rows = if let Some(cr) = self.cache.get_query_rows(
+        };
+        let fetch_bounds = || async {
+            if let Some(cr) = self.cache.get_query_rows(
                 &user_hash,
                 &schema.model_id,
                 &schema.refresh_gen,
@@ -1553,6 +1547,41 @@ impl RouterEngine {
                 Some(fetched)
             } else {
                 None
+            }
+        };
+
+        let ((rows, from_qcache), pre_bounds) = if speculative_bounds {
+            let (m_res, b_res) = tokio::join!(fetch_main, fetch_bounds());
+            (m_res?, b_res)
+        } else {
+            (fetch_main.await?, None)
+        };
+
+        let mut values: Vec<Value> = Vec::with_capacity(rows.len());
+        let mut null_count = 0usize;
+        for r in &rows {
+            let v = r.values().next().cloned().unwrap_or(Value::Null);
+            if v.is_null() {
+                null_count += 1;
+            } else {
+                values.push(v);
+            }
+        }
+        sort_peek_values(&mut values);
+        let truncated = rows.len() >= cap;
+
+        let mut col_min = values.first().cloned().unwrap_or(Value::Null);
+        let mut col_max = values.last().cloned().unwrap_or(Value::Null);
+        let mut total_distinct_count: Option<u64> = None;
+
+        // When a non-search peek is truncated (e.g. Date[Date] or high-cardinality City),
+        // use the parallel-fetched (or fallback-fetched) exact full-column min, max, and distinct_count
+        // so date/numeric ranges are never truncated to the TOPN sample window.
+        if include_full_bounds && truncated && !pushed_search && !is_bool_col {
+            let b_rows = if let Some(b) = pre_bounds {
+                Some(b)
+            } else {
+                fetch_bounds().await
             };
             if let Some(row) = b_rows.and_then(|mut rs| rs.drain(..).next()) {
                 if let Some(v) = find_dax_col(&row, "min").filter(|v| !v.is_null()) {
@@ -3127,7 +3156,7 @@ impl RouterEngine {
             && !overlay_non_additive
             && !semi_time_blocked
             && !candidates.is_empty();
-        let fused_hit = if can_try_fused {
+        let mut fused_outcome = if can_try_fused {
             self.try_fused_explain(
                 &schema,
                 &measure.name,
@@ -3138,68 +3167,109 @@ impl RouterEngine {
             )
             .await
         } else {
-            None
+            FusedExplainOutcome::Fallback
         };
 
-        // 1. Re-derive current (and optional comparison) cell value in parallel (skipped when fused UNION hit!)
+        // If single-period fused UNION saw a blank result with filters, attempt cold-cache filter
+        // auto-healing directly without burning a duplicate `cell_spec` HTTP round-trip!
+        let mut healed_from_blank: Vec<Value> = Vec::new();
+        let mut confirmed_blank_from_fused = false;
+        if matches!(fused_outcome, FusedExplainOutcome::BlankCurrent) && compare_filters.is_empty() {
+            if !filters.is_empty() {
+                if let Ok(uh) = self.fabric.auth().user_hash().await {
+                    let (healed_f, new_resolved, _hints) = self
+                        .try_recover_empty_filters(&uh, &schema, &filters)
+                        .await;
+                    if !new_resolved.is_empty() {
+                        filters = healed_f;
+                        healed_from_blank = new_resolved;
+                        fused_outcome = self
+                            .try_fused_explain(
+                                &schema,
+                                &measure.name,
+                                &candidates,
+                                &filters,
+                                &compare_filters,
+                                explain_cap,
+                            )
+                            .await;
+                    } else {
+                        confirmed_blank_from_fused = true;
+                    }
+                }
+            } else {
+                confirmed_blank_from_fused = true;
+            }
+        }
+
+        // 1. Re-derive current (and optional comparison) cell value in parallel (skipped when fused UNION hit or confirmed blank!)
         let (cell_val, prev_val, prev_res_opt, explain_resolved_filters, fused_single, fused_var) =
-            if let Some(fused) = fused_hit {
-                (
+            match fused_outcome {
+                FusedExplainOutcome::Hit(fused) => (
                     fused.cur_total,
                     fused.prev_total,
                     None,
-                    Vec::new(),
+                    healed_from_blank,
                     Some(fused.single_results),
                     Some(fused.var_results),
-                )
-            } else {
-                let cell_spec = SingleQuerySpec {
-                    model: schema.model_name.clone(),
-                    measures: vec![measure.name.clone()],
-                    filters: filters.clone(),
-                    ..Default::default()
-                };
-                let (cell_res, prev_res_opt) = if compare_filters.is_empty() {
-                    (self.run_one_query(cell_spec, &[], None).await, None)
-                } else {
-                    let prev_spec = SingleQuerySpec {
+                ),
+                FusedExplainOutcome::BlankCurrent if confirmed_blank_from_fused => (
+                    Value::Null,
+                    Value::Null,
+                    None,
+                    healed_from_blank,
+                    None,
+                    None,
+                ),
+                _ => {
+                    let cell_spec = SingleQuerySpec {
                         model: schema.model_name.clone(),
                         measures: vec![measure.name.clone()],
-                        filters: compare_filters.clone(),
+                        filters: filters.clone(),
                         ..Default::default()
                     };
-                    let (c, p) = tokio::join!(
-                        self.run_one_query(cell_spec, &[], None),
-                        self.run_one_query(prev_spec, &[], None)
-                    );
-                    (c, Some(p))
-                };
-                let cv = cell_res["rows"]
-                    .as_array()
-                    .and_then(|arr| arr.first())
-                    .and_then(|r| r.as_object())
-                    .and_then(|o| o.values().next())
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                let pv = prev_res_opt
-                    .as_ref()
-                    .and_then(|r| r["rows"].as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|r| r.as_object())
-                    .and_then(|o| o.values().next())
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                let mut resolved: Vec<Value> = Vec::new();
-                for src in std::iter::once(&cell_res).chain(prev_res_opt.iter()) {
-                    if let Some(arr) = src["resolved_filters"].as_array() {
-                        for item in arr {
-                            if !resolved.contains(item) {
-                                resolved.push(item.clone());
+                    let (cell_res, prev_res_opt) = if compare_filters.is_empty() {
+                        (self.run_one_query(cell_spec, &[], None).await, None)
+                    } else {
+                        let prev_spec = SingleQuerySpec {
+                            model: schema.model_name.clone(),
+                            measures: vec![measure.name.clone()],
+                            filters: compare_filters.clone(),
+                            ..Default::default()
+                        };
+                        let (c, p) = tokio::join!(
+                            self.run_one_query(cell_spec, &[], None),
+                            self.run_one_query(prev_spec, &[], None)
+                        );
+                        (c, Some(p))
+                    };
+                    let cv = cell_res["rows"]
+                        .as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(|r| r.as_object())
+                        .and_then(|o| o.values().next())
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let pv = prev_res_opt
+                        .as_ref()
+                        .and_then(|r| r["rows"].as_array())
+                        .and_then(|arr| arr.first())
+                        .and_then(|r| r.as_object())
+                        .and_then(|o| o.values().next())
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let mut resolved: Vec<Value> = healed_from_blank;
+                    for src in std::iter::once(&cell_res).chain(prev_res_opt.iter()) {
+                        if let Some(arr) = src["resolved_filters"].as_array() {
+                            for item in arr {
+                                if !resolved.contains(item) {
+                                    resolved.push(item.clone());
+                                }
                             }
                         }
                     }
+                    (cv, pv, prev_res_opt, resolved, None, None)
                 }
-                (cv, pv, prev_res_opt, resolved, None, None)
             };
         let attach_route = |mut v: Value| -> Value {
             if let Some(ref via) = routed_model_via {
@@ -3234,33 +3304,47 @@ impl RouterEngine {
                     "finding": "No explicit filters were applied; the underlying table may be empty or filtered by RLS."
                 }));
             } else {
-                // Fire unfiltered baseline + leave-one-out probes concurrently in one parallel wave
-                let base_spec = SingleQuerySpec {
-                    model: schema.model_name.clone(),
-                    measures: vec![measure.name.clone()],
-                    ..Default::default()
+                // Prefer 1-call fused `EVALUATE ROW("__base", ..., "__loo_0", ...)` when filters >= 2
+                // (cutting 3..7 HTTP calls down to 1), falling back to parallel probes on unsupported hosts.
+                let fused_loo = if filters.len() >= 2 {
+                    self.try_fused_blank_loo(&schema, &measure.name, &filters).await
+                } else {
+                    None
                 };
-                let loo_futs = (0..filters.len().min(6)).map(|drop_idx| {
-                    let reduced: Vec<FilterSpec> = filters
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| *i != drop_idx)
-                        .map(|(_, f)| f.clone())
-                        .collect();
-                    let spec = SingleQuerySpec {
+                let (base_val, loo_vals): (Value, Vec<(usize, Value)>) = if let Some(hit) = fused_loo {
+                    hit
+                } else {
+                    let base_spec = SingleQuerySpec {
                         model: schema.model_name.clone(),
                         measures: vec![measure.name.clone()],
-                        filters: reduced,
                         ..Default::default()
                     };
-                    async move { (drop_idx, self.run_one_query(spec, &[], None).await) }
-                });
-                let (base_res, loo_results) = if filters.len() >= 2 {
-                    tokio::join!(self.run_one_query(base_spec, &[], None), join_all(loo_futs))
-                } else {
-                    (self.run_one_query(base_spec, &[], None).await, Vec::new())
+                    let loo_futs = (0..filters.len().min(6)).map(|drop_idx| {
+                        let reduced: Vec<FilterSpec> = filters
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| *i != drop_idx)
+                            .map(|(_, f)| f.clone())
+                            .collect();
+                        let spec = SingleQuerySpec {
+                            model: schema.model_name.clone(),
+                            measures: vec![measure.name.clone()],
+                            filters: reduced,
+                            ..Default::default()
+                        };
+                        async move { (drop_idx, self.run_one_query(spec, &[], None).await) }
+                    });
+                    let (base_res, loo_results) = if filters.len() >= 2 {
+                        tokio::join!(self.run_one_query(base_spec, &[], None), join_all(loo_futs))
+                    } else {
+                        (self.run_one_query(base_spec, &[], None).await, Vec::new())
+                    };
+                    let lv = loo_results
+                        .into_iter()
+                        .map(|(i, r)| (i, first_cell_value(&r)))
+                        .collect();
+                    (first_cell_value(&base_res), lv)
                 };
-                let base_val = first_cell_value(&base_res);
 
                 if base_val.is_null() {
                     checks.push(json!({
@@ -3290,8 +3374,7 @@ impl RouterEngine {
                         )
                     }));
                 } else {
-                    for (idx, res) in loo_results {
-                        let v = first_cell_value(&res);
+                    for (idx, v) in loo_vals {
                         if !v.is_null() {
                             let f = &filters[idx];
                             culprit_filters.push(json!({
@@ -3835,7 +3918,6 @@ impl RouterEngine {
 
     /// Execute a single-call fused `UNION(SELECTCOLUMNS(...))` DAX query for `explain`,
     /// replacing 5 (single-period) or 10 (YoY) HTTP calls across 2 waves with 1 call (0 warm).
-    /// Returns `None` on blank/typo/negative-truncated/unsupported responses so `explain` falls back cleanly.
     async fn try_fused_explain(
         &self,
         schema: &ModelSchema,
@@ -3844,8 +3926,8 @@ impl RouterEngine {
         filters: &[FilterSpec],
         compare_filters: &[FilterSpec],
         cap: usize,
-    ) -> Option<FusedExplainResult> {
-        let dax = crate::dax::build_fused_explain_dax(
+    ) -> FusedExplainOutcome {
+        let Ok(dax) = crate::dax::build_fused_explain_dax(
             schema,
             measure_name,
             candidates,
@@ -3853,9 +3935,12 @@ impl RouterEngine {
             compare_filters,
             cap,
             true,
-        )
-        .ok()?;
-        let user_hash = self.fabric.auth().user_hash().await.ok()?;
+        ) else {
+            return FusedExplainOutcome::Fallback;
+        };
+        let Ok(user_hash) = self.fabric.auth().user_hash().await else {
+            return FusedExplainOutcome::Fallback;
+        };
         let dax_hash = sha256_hex(&dax);
         let is_yoy = !compare_filters.is_empty();
 
@@ -3865,15 +3950,35 @@ impl RouterEngine {
             &schema.refresh_gen,
             &dax_hash,
         ) {
-            return parse_fused_explain_rows(&cached_rows, measure_name, candidates, is_yoy, cap);
+            return match parse_fused_explain_rows(&cached_rows, measure_name, candidates, is_yoy, cap) {
+                Some(hit) => FusedExplainOutcome::Hit(hit),
+                None => FusedExplainOutcome::Fallback,
+            };
         }
 
-        let fetched = self
+        let Ok(fetched) = self
             .fabric
             .execute_dax(&schema.workspace_id, &schema.model_id, &dax)
             .await
-            .ok()?;
-        let parsed = parse_fused_explain_rows(&fetched, measure_name, candidates, is_yoy, cap)?;
+        else {
+            return FusedExplainOutcome::Fallback;
+        };
+        if !is_yoy {
+            if fetched.is_empty() && !filters.is_empty() {
+                return FusedExplainOutcome::BlankCurrent;
+            }
+            let explicit_blank = fetched.iter().any(|r| {
+                r.get("P").and_then(|v| v.as_str()) == Some("C")
+                    && r.get("D").and_then(|v| v.as_str()) == Some("__TOTAL__")
+                    && r.get("V").map(Value::is_null).unwrap_or(true)
+            });
+            if explicit_blank {
+                return FusedExplainOutcome::BlankCurrent;
+            }
+        }
+        let Some(parsed) = parse_fused_explain_rows(&fetched, measure_name, candidates, is_yoy, cap) else {
+            return FusedExplainOutcome::Fallback;
+        };
         let _ = self.cache.put_query_rows(
             &user_hash,
             &schema.model_id,
@@ -3881,7 +3986,52 @@ impl RouterEngine {
             &dax_hash,
             &fetched,
         );
-        Some(parsed)
+        FusedExplainOutcome::Hit(parsed)
+    }
+
+    /// Execute a single-call `EVALUATE ROW("__base", ..., "__loo_0", ...)` blank-cell diagnosis
+    /// probe (replacing `1 + N` separate Fabric HTTP calls with 1 call, cached per user+refresh).
+    async fn try_fused_blank_loo(
+        &self,
+        schema: &ModelSchema,
+        measure_name: &str,
+        filters: &[FilterSpec],
+    ) -> Option<(Value, Vec<(usize, Value)>)> {
+        let dax = crate::dax::build_blank_loo_dax(schema, measure_name, filters).ok()?;
+        let user_hash = self.fabric.auth().user_hash().await.ok()?;
+        let dax_hash = sha256_hex(&dax);
+        let rows = if let Some(cached) = self.cache.get_query_rows(
+            &user_hash,
+            &schema.model_id,
+            &schema.refresh_gen,
+            &dax_hash,
+        ) {
+            cached
+        } else {
+            let fetched = self
+                .fabric
+                .execute_dax(&schema.workspace_id, &schema.model_id, &dax)
+                .await
+                .ok()?;
+            let _ = self.cache.put_query_rows(
+                &user_hash,
+                &schema.model_id,
+                &schema.refresh_gen,
+                &dax_hash,
+                &fetched,
+            );
+            fetched
+        };
+        let row = rows.first()?;
+        let base_val = find_dax_col(row, "__base")?;
+        let n = filters.len().min(6);
+        let mut loo_vals = Vec::with_capacity(n);
+        for idx in 0..n {
+            let key = format!("__loo_{idx}");
+            let v = find_dax_col(row, &key)?;
+            loo_vals.push((idx, v));
+        }
+        Some((base_val, loo_vals))
     }
 
     /// Auto-draft a schema-valid Virtual Ontology + companion Gap Queue from live models,
@@ -4512,6 +4662,62 @@ pub fn bfs_chain_ids(edges: &[(String, String)], start_id: &str, max_hops: usize
         frontier = next;
     }
     out.into_iter().collect()
+}
+
+enum FusedExplainOutcome {
+    Hit(FusedExplainResult),
+    BlankCurrent,
+    Fallback,
+}
+
+/// Heuristic predicting whether a `peek` column is likely high-cardinality (>50 distinct values)
+/// so its full-column `MIN`/`MAX`/`DISTINCTCOUNT` bounds query runs in parallel with `TOPN(...)`
+/// (cutting cold latency ~45-50%) while keeping small executive dimensions at 1 HTTP call.
+fn likely_high_cardinality_column(col_name: &str, data_type: &str) -> bool {
+    let dl = data_type.to_lowercase();
+    let nl = col_name.to_lowercase();
+    if dl.contains("date") || dl.contains("time") {
+        return true;
+    }
+    if matches!(
+        dl.as_str(),
+        "int64" | "integer" | "double" | "decimal" | "currency" | "whole number"
+    ) {
+        let small_num = ["year", "quarter", "month", "week", "day", "flag", "tier", "level", "rating"]
+            .iter()
+            .any(|k| nl.contains(k));
+        return !small_num;
+    }
+    if matches!(
+        nl.as_str(),
+        "category"
+            | "subcategory"
+            | "region"
+            | "segment"
+            | "continent"
+            | "country"
+            | "state"
+            | "channel"
+            | "status"
+            | "type"
+            | "class"
+            | "department"
+            | "brand"
+            | "gender"
+            | "day name"
+            | "month name"
+    ) {
+        return false;
+    }
+    [
+        "date", "time", "city", "customer", "client", "product", "sku", "email", "order",
+        "invoice", "account", "suburb", "postal", "zip", "address", "street", "employee",
+        "vendor", "supplier", "merchant", "asset", "device", "code", "number",
+    ]
+    .iter()
+    .any(|k| nl.contains(k))
+        || nl.ends_with("id")
+        || nl.ends_with("key")
 }
 
 struct FusedExplainResult {
