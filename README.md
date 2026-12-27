@@ -1,6 +1,8 @@
 # Open Fabric Ontology
 
-An open, portable OneLake ontology format and single compiled Rust binary (`open-fabric-ontology`) that connects AI agents (Claude, Copilot Studio, Cursor, VS Code, Foundry) **live** across all your Microsoft Fabric and Power BI Semantic Models, with zero local files, zero preview toggles, and zero vendor lock-in.
+**No double up on TMDL. Use your existing Microsoft Fabric and Power BI Semantic Models with zero extra maintenance, and get every feature of Fabric Ontology plus more.**
+
+`open-fabric-ontology` is an open, portable OneLake ontology format and single compiled Rust binary that connects AI agents (Claude, Copilot Studio, Cursor, VS Code, Foundry) **live** across all your Semantic Models on VertiPaq. Store shared certified business terms, synonyms, lineage, and cross-model links in a simple MIT JSON file in OneLake (versioned in Git), while keeping Calculation Groups, RLS, Field Parameters, and exact Decimals working directly on your existing models with no second copy to maintain and no 200-row cap.
 
 Built for **business users and AI analysts** who need fast, accurate answers across many live Semantic Models, not a 50-tool developer workbench.
 
