@@ -49,7 +49,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "peek",
-            "description": "List real distinct values of a column (server-side search on high-cardinality columns).",
+            "description": "List real distinct values of a column (server-side search on large columns; model/table optional).",
             "annotations": readonly_annotations("Peek Values", true),
             "inputSchema": {
                 "type": "object",
@@ -60,7 +60,7 @@ pub fn tool_definitions() -> Value {
                     "search": { "type": "string" },
                     "limit": { "type": "integer" }
                 },
-                "required": ["model", "table", "column"]
+                "required": ["column"]
             }
         },
         {

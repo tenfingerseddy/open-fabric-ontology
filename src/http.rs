@@ -81,8 +81,14 @@ async fn http_mcp(
 
     match handle_rpc(&eng, &req).await {
         Some(rpc_resp) => {
+            let resp_proto_val = rpc_resp
+                .get("result")
+                .and_then(|r| r.get("protocolVersion"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| HeaderValue::from_str(s).ok())
+                .unwrap_or(proto_val);
             let mut resp = (StatusCode::OK, Json(rpc_resp)).into_response();
-            resp.headers_mut().insert(proto_hdr, proto_val);
+            resp.headers_mut().insert(proto_hdr, resp_proto_val);
             resp
         }
         None => {

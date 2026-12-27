@@ -26,6 +26,10 @@ struct CachedToken {
     expires_at: u64,
     #[serde(default)]
     refresh_token: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    tenant: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -58,6 +62,8 @@ impl AuthProvider {
             access_token: token.to_string(),
             expires_at: u64::MAX,
             refresh_token: None,
+            source: Some("static".to_string()),
+            tenant: None,
         };
         map.insert(FABRIC_RESOURCE.to_string(), entry.clone());
         map.insert(PBI_RESOURCE.to_string(), entry.clone());
@@ -158,16 +164,36 @@ impl AuthProvider {
             }
         }
 
-        // 3. Saved disk refresh token from `open-fabric-ontology login`
+        // 3. Explicit AZURE_CONFIG_DIR profile: strictly honor that Azure CLI profile
+        // without leaking tokens from `open-fabric-ontology login` or another AZURE_CONFIG_DIR.
+        if let Some(az_dir) = az_config_dir_override() {
+            if let Some(tok) = try_az_disk_cache(resource, Some(&az_dir)) {
+                return Ok(tok);
+            }
+            let res_owned = resource.to_string();
+            return tokio::task::spawn_blocking(move || {
+                acquire_az_cli_blocking(&res_owned, Some(&az_dir))
+            })
+            .await
+            .context("az CLI token task failed")?;
+        }
+
+        // 4. Saved disk refresh token from `open-fabric-ontology login`
         if let Some(tok) = self.try_disk_refresh(resource).await? {
             return Ok(tok);
         }
 
-        // 4. Existing `az login` session (honors AZURE_CONFIG_DIR; runs off async worker threads)
+        // 5. Default `az login` session (profile-fingerprinted disk cache; runs off async worker threads)
+        let default_az_dir = default_az_config_dir();
+        if let Some(tok) = try_az_disk_cache(resource, default_az_dir.as_deref()) {
+            return Ok(tok);
+        }
         let res_owned = resource.to_string();
-        tokio::task::spawn_blocking(move || acquire_az_cli_blocking(&res_owned))
-            .await
-            .context("az CLI token task failed")?
+        tokio::task::spawn_blocking(move || {
+            acquire_az_cli_blocking(&res_owned, default_az_dir.as_deref())
+        })
+        .await
+        .context("az CLI token task failed")?
     }
 
     async fn acquire_service_principal(
@@ -207,6 +233,8 @@ impl AuthProvider {
             expires_at: jwt_exp(&access_token).unwrap_or_else(|| now_unix() + expires_in),
             access_token,
             refresh_token: None,
+            source: Some("spn".to_string()),
+            tenant: Some(tenant_id.trim().to_string()),
         })
     }
 
@@ -261,6 +289,8 @@ impl AuthProvider {
                     expires_at: jwt_exp(at)
                         .unwrap_or_else(|| now_unix() + v["expires_in"].as_u64().unwrap_or(3600)),
                     refresh_token: v["refresh_token"].as_str().map(ToString::to_string),
+                    source: Some("device_code".to_string()),
+                    tenant: Some(tenant.trim().to_string()),
                 };
                 store.tokens.insert(PBI_RESOURCE.to_string(), ct.clone());
                 if let Some(rt) = &ct.refresh_token {
@@ -296,27 +326,35 @@ impl AuthProvider {
         };
         let now = now_unix();
         if let Some(tok) = store.tokens.get(resource) {
-            if tok.expires_at > now.saturating_add(300) {
+            if is_device_code_token(tok) && tok.expires_at > now.saturating_add(300) {
                 return Ok(Some(tok.clone()));
             }
         }
-        let rt = store
+        let rt_and_tenant = store
             .tokens
             .get(resource)
-            .and_then(|t| t.refresh_token.clone())
+            .filter(|t| is_device_code_token(t))
+            .and_then(|t| t.refresh_token.clone().map(|rt| (rt, t.tenant.clone())))
             .or_else(|| {
                 store
                     .tokens
                     .values()
-                    .find_map(|t| t.refresh_token.clone())
+                    .filter(|t| is_device_code_token(t))
+                    .find_map(|t| t.refresh_token.clone().map(|rt| (rt, t.tenant.clone())))
             });
-        let Some(rt) = rt else { return Ok(None) };
+        let Some((rt, stored_tenant)) = rt_and_tenant else {
+            return Ok(None);
+        };
         let client_id = std::env::var("FABRIC_ROUTER_CLIENT_ID")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| FIRST_PARTY_CLIENT_ID.to_string());
+        let tenant = stored_tenant
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or("organizations");
         if let Ok(fresh) = self
-            .redeem_refresh(&client_id, "organizations", &rt, resource)
+            .redeem_refresh(&client_id, tenant, &rt, resource)
             .await
         {
             store.tokens.insert(resource.to_string(), fresh.clone());
@@ -365,12 +403,123 @@ impl AuthProvider {
                 .as_str()
                 .map(ToString::to_string)
                 .or_else(|| Some(refresh_token.to_string())),
+            source: Some("device_code".to_string()),
+            tenant: Some(tenant.trim().to_string()),
         })
     }
 
 }
 
-fn acquire_az_cli_blocking(resource: &str) -> Result<CachedToken> {
+fn is_device_code_token(tok: &CachedToken) -> bool {
+    tok.source.as_deref() == Some("device_code")
+        || (tok.source.is_none() && tok.refresh_token.is_some())
+}
+
+fn az_config_dir_override() -> Option<PathBuf> {
+    std::env::var_os("AZURE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn default_az_config_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".azure"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".azure"))
+    }
+}
+
+fn file_metadata_sig(path: &std::path::Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("{}:{mtime_ns}", meta.len())
+        }
+        Err(_) => "none".to_string(),
+    }
+}
+
+/// Deterministic profile-scoped cache key for `az` CLI tokens.
+/// Includes the active Azure CLI config directory and file fingerprints of `azureProfile.json`
+/// and MSAL cache files so switching `AZURE_CONFIG_DIR`, `az login`, `az account set`, or
+/// `az logout` immediately invalidates cached tokens and prevents cross-tenant leaks.
+pub fn az_profile_cache_key(az_dir: Option<&std::path::Path>, resource: &str) -> String {
+    let sig = match az_dir {
+        Some(dir) => {
+            let norm = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            format!(
+                "{}|{}|{}|{}",
+                norm.to_string_lossy(),
+                file_metadata_sig(&dir.join("azureProfile.json")),
+                file_metadata_sig(&dir.join("msal_token_cache.json")),
+                file_metadata_sig(&dir.join("msal_token_cache.bin")),
+            )
+        }
+        None => "default-no-home".to_string(),
+    };
+    let digest = sha256_hex(&sig);
+    format!("az::{}::{resource}", &digest[..16])
+}
+
+/// Pure helper selecting an unexpired cached token from a parsed `tokens.json` string.
+/// Enforces strict isolation between `AZURE_CONFIG_DIR` profiles and `open-fabric-ontology login`.
+pub fn select_disk_cached_token(
+    tokens_json: &str,
+    resource: &str,
+    az_override: Option<&std::path::Path>,
+    default_az_dir: Option<&std::path::Path>,
+    now: u64,
+) -> Option<String> {
+    let store: DiskTokenStore = serde_json::from_str(tokens_json).ok()?;
+    let min_exp = now.saturating_add(300);
+    if let Some(dir) = az_override {
+        let key = az_profile_cache_key(Some(dir), resource);
+        return store
+            .tokens
+            .get(&key)
+            .filter(|t| t.expires_at > min_exp)
+            .map(|t| t.access_token.clone());
+    }
+    if let Some(tok) = store
+        .tokens
+        .get(resource)
+        .filter(|t| is_device_code_token(t) && t.expires_at > min_exp)
+    {
+        return Some(tok.access_token.clone());
+    }
+    let az_key = az_profile_cache_key(default_az_dir, resource);
+    store
+        .tokens
+        .get(&az_key)
+        .filter(|t| t.expires_at > min_exp)
+        .map(|t| t.access_token.clone())
+}
+
+fn try_az_disk_cache(resource: &str, az_dir: Option<&std::path::Path>) -> Option<CachedToken> {
+    let store = load_disk_store()?;
+    let key = az_profile_cache_key(az_dir, resource);
+    let now = now_unix();
+    store
+        .tokens
+        .get(&key)
+        .filter(|t| t.expires_at > now.saturating_add(300))
+        .cloned()
+}
+
+fn acquire_az_cli_blocking(resource: &str, az_dir: Option<&std::path::Path>) -> Result<CachedToken> {
     let args = [
         "account",
         "get-access-token",
@@ -403,9 +552,16 @@ fn acquire_az_cli_blocking(resource: &str) -> Result<CachedToken> {
     if raw.is_empty() {
         bail!("Empty token returned by az CLI");
     }
-    let tok = token_from_raw(&raw);
+    let mut tok = token_from_raw(&raw);
+    tok.source = Some("az_cli".to_string());
     let mut store = load_disk_store().unwrap_or_default();
-    store.tokens.insert(resource.to_string(), tok.clone());
+    let now = now_unix();
+    store
+        .tokens
+        .retain(|k, v| !k.starts_with("az::") || v.expires_at > now);
+    store
+        .tokens
+        .insert(az_profile_cache_key(az_dir, resource), tok.clone());
     let _ = save_disk_store(&store);
     Ok(tok)
 }
@@ -415,6 +571,8 @@ fn token_from_raw(raw: &str) -> CachedToken {
         access_token: raw.to_string(),
         expires_at: jwt_exp(raw).unwrap_or_else(|| now_unix() + 1800),
         refresh_token: None,
+        source: Some("env".to_string()),
+        tenant: None,
     }
 }
 

@@ -5753,4 +5753,131 @@ async fn regression_live_discover_and_explain_hardening() {
             && fallback_dir.ends_with("open-fabric-ontology"),
         "fallback cache dir must use OS temp dir, never cwd '.' (got: {fallback_dir:?})"
     );
+
+    // 39. Multi-tenant AZURE_CONFIG_DIR isolation, az profile fingerprint invalidation,
+    // and legacy v1.4.21 az-polluted token neutralization in src/auth.rs
+    use open_fabric_ontology::auth::{
+        az_profile_cache_key, select_disk_cached_token, PBI_RESOURCE,
+    };
+    let tmp_az = tempfile::tempdir().unwrap();
+    let az_tenant_a = tmp_az.path().join("tenant-a");
+    let az_tenant_b = tmp_az.path().join("tenant-b");
+    std::fs::create_dir_all(&az_tenant_a).unwrap();
+    std::fs::create_dir_all(&az_tenant_b).unwrap();
+    std::fs::write(az_tenant_a.join("azureProfile.json"), r#"{"subscriptions":[{"id":"a"}]}"#).unwrap();
+    std::fs::write(az_tenant_b.join("azureProfile.json"), r#"{"subscriptions":[{"id":"b"}]}"#).unwrap();
+
+    let key_a = az_profile_cache_key(Some(&az_tenant_a), PBI_RESOURCE);
+    let key_b = az_profile_cache_key(Some(&az_tenant_b), PBI_RESOURCE);
+    assert_ne!(key_a, key_b, "distinct AZURE_CONFIG_DIR profiles must produce distinct cache keys");
+
+    let now = 2_000_000_000u64;
+    let store_json = serde_json::json!({
+        "tokens": {
+            PBI_RESOURCE: {
+                "access_token": "tok-device-login",
+                "expires_at": now + 3600,
+                "refresh_token": "rt-device-login",
+                "source": "device_code"
+            },
+            key_a.clone(): {
+                "access_token": "tok-tenant-a",
+                "expires_at": now + 3600,
+                "refresh_token": null,
+                "source": "az_cli"
+            }
+        }
+    })
+    .to_string();
+    // Explicit AZURE_CONFIG_DIR=tenant-a returns tenant-a token (not device_code login)
+    assert_eq!(
+        select_disk_cached_token(&store_json, PBI_RESOURCE, Some(&az_tenant_a), Some(&az_tenant_a), now).as_deref(),
+        Some("tok-tenant-a"),
+        "explicit AZURE_CONFIG_DIR must hit its own scoped az slot"
+    );
+    // Explicit AZURE_CONFIG_DIR=tenant-b must NOT leak tenant-a or device_code token
+    assert_eq!(
+        select_disk_cached_token(&store_json, PBI_RESOURCE, Some(&az_tenant_b), Some(&az_tenant_a), now),
+        None,
+        "switching AZURE_CONFIG_DIR must never leak another tenant's or device_code cached token"
+    );
+    // Unset AZURE_CONFIG_DIR prefers device_code login token
+    assert_eq!(
+        select_disk_cached_token(&store_json, PBI_RESOURCE, None, Some(&az_tenant_a), now).as_deref(),
+        Some("tok-device-login"),
+        "unset AZURE_CONFIG_DIR must preserve and prefer device_code login token"
+    );
+    // Legacy v1.4.21 az-polluted bare resource entry (source=null, refresh_token=null) must NOT leak
+    let legacy_polluted = serde_json::json!({
+        "tokens": {
+            PBI_RESOURCE: {
+                "access_token": "tok-legacy-az-leak",
+                "expires_at": now + 3600,
+                "refresh_token": null
+            }
+        }
+    })
+    .to_string();
+    assert_eq!(
+        select_disk_cached_token(&legacy_polluted, PBI_RESOURCE, None, Some(&az_tenant_b), now),
+        None,
+        "legacy unscoped az token without refresh_token/source must be ignored on upgrade"
+    );
+    // Mutating azureProfile.json (simulating `az login` / `az account set` / `az logout`) invalidates key
+    std::fs::write(
+        az_tenant_a.join("azureProfile.json"),
+        r#"{"subscriptions":[{"id":"a-switched-account"}]}"#,
+    )
+    .unwrap();
+    let key_a_after = az_profile_cache_key(Some(&az_tenant_a), PBI_RESOURCE);
+    assert_ne!(
+        key_a, key_a_after,
+        "updating azureProfile.json must invalidate cached az CLI token immediately"
+    );
+
+    // 40. MCP peek inputSchema only requires `column` so strict MCP clients allow Table[Column]
+    // and zero-config omitted-model auto-routing while shrinking mcp_tools_bytes
+    let tools = open_fabric_ontology::mcp::tool_definitions();
+    let peek_tool = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "peek")
+        .unwrap();
+    assert_eq!(
+        peek_tool["inputSchema"]["required"],
+        serde_json::json!(["column"]),
+        "peek inputSchema must only require 'column' so omitted model/table works in strict MCP hosts"
+    );
+
+    // 41. Stateless POST /mcp initialize aligns MCP-Protocol-Version header with negotiated protocolVersion
+    let http_router = open_fabric_ontology::http::build_router(eng.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, http_router).await;
+    });
+    let init_resp = reqwest::Client::new()
+        .post(format!("http://{addr}/mcp"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init_resp.status(), 200);
+    assert_eq!(
+        init_resp
+            .headers()
+            .get("mcp-protocol-version")
+            .and_then(|v| v.to_str().ok()),
+        Some("2024-11-05"),
+        "POST /mcp initialize must align MCP-Protocol-Version response header with negotiated version"
+    );
+    let init_json: serde_json::Value = init_resp.json().await.unwrap();
+    assert_eq!(init_json["result"]["protocolVersion"], "2024-11-05");
+    srv.abort();
 }
