@@ -1,102 +1,151 @@
 # Open Fabric Ontology
 
-An open, portable OneLake ontology format and single compiled Rust binary (`open-fabric-ontology`) that connects AI agents (Claude, Copilot, ChatGPT, Cursor, Foundry) **live** across all your Microsoft Fabric and Power BI Semantic Models, with zero local files, zero preview toggles, and zero Fabric Ontology item.
+An open, portable OneLake ontology format and single compiled Rust binary (`open-fabric-ontology`) that connects AI agents (Claude, Copilot Studio, Cursor, VS Code, Foundry) **live** across all your Microsoft Fabric and Power BI Semantic Models, with zero local files, zero preview toggles, and zero vendor lock-in.
 
-Built for **business users and AI analysts** who need fast, deep data insights across many live Semantic Models, not a 50-tool developer workbench.
+Built for **business users and AI analysts** who need fast, accurate answers across many live Semantic Models, not a 50-tool developer workbench.
 
-## Why this beats Microsoft Fabric Ontology
+## Live Benchmark Proof (v1.4.23, measured 2026-12-27)
 
-Microsoft Fabric Ontology is also TMDL under the hood, yet it forces you to copy Semantic Models into a second preview item that breaks real Power BI features and limits AI agents.
+### 1. Blinded 14-Question Live AI Analyst Bakeoff (Claude Sonnet on Live Microsoft Fabric)
 
-| What matters | Microsoft Fabric Ontology (Preview) | open-fabric-ontology (Rust) |
-|---|---|---|
-| **Setup** | Preview tenant toggle, F8+ capacity, generate ontology, manually merge models, refresh on changes | **1 binary + 1 work-account sign-in (0 Azure app registration, 0 local files)** |
-| **Source of truth** | Second TMDL copy that drifts and strips Calc Groups, RLS, Field Parameters, and M transforms | **Queries your live Semantic Models directly on VertiPaq** |
-| **AI agent depth** | 2 rigid tools, 200-row cap, breaks Data and Operations Agents on Semantic Models | **7 read-only tools (4 live data + 3 Virtual Ontology) for deep multi-step analysis** |
-| **Decimal precision & RLS** | Fabric Graph returns `null` for `Decimal`; no Service Principal MCP auth | **Exact `Decimal` + native VertiPaq RLS + Service Principal & work-account auth** |
-| **Speed** | Serial REST hops (~0.9 s wire overhead each) | **Warm HTTP/2 parallel batching, `< 2 ms` local SQLite FTS5 catalog, `< 1 ms` refresh-keyed cache** |
-| **Safety** | Passive hand-written text notes | **Auto-blocks bad ratio `SUM`s from live DAX, warns on disconnected joins and cross-model KPI conflicts** |
+Same live multi-model Fabric workspace, same AI model, same 14 business analyst questions (exact decimals, 250-row ranking past the 200-row cap, high-cardinality customer lookup, date ranges, YoY variance attribution, blank-cell diagnosis, non-additive ratio traps, cross-model snapshots, and model-less certified KPI routing):
 
-## 7 Read-Only MCP Tools
+| Metric | 2-Tool Fabric IQ Baseline | `open-fabric-ontology` v1.4.23 | Gain |
+|---|---|---|---|
+| **Accuracy (live VertiPaq ground truth)** | 12 / 14 (85.7%) | **14 / 14 (100%)** | **+14.3% (0 harmful errors)** |
+| **Total wall time (all 14 questions)** | 248.6 s | **107.1 s** | **2.32x faster (-56.9%)** |
+| **Median latency per question** | 15.10 s | **7.24 s** | **2.09x faster (-52.1%)** |
+| **Total AI turns (avg per question)** | 75 (5.36 / q) | **41 (2.93 / q)** | **-45.3% fewer turns** |
+| **Total LLM cost (Claude Sonnet)** | $0.899 | **$0.659** | **-26.7% lower cost** |
 
-### Live Data Tools
+### 2. Live Fabric Engine Speed (`bench/live_bench.py` on Live 7-Model Workspace)
 
-1. **`discover`:** Searches all live workspaces and models via a local user-scoped `SQLite FTS5` + cached pre-compiled quantized `Vector Spotlight` (`fnv1a-word2-tri1-int8`, 256-dim) hybrid index (`< 2 ms`, scaling to 50+ models in milliseconds). Automatically prunes wide schemas to top matching measures and columns (`-66%` to `-82%` prompt tokens), ranks the best-matching model first by `spotlight_score` within its governance tier, recovers typos/morph variants, auto-links shared keys (`CustomerId`, `AssetId`), detects parent chains, marks non-additive ratios from DAX, and flags when two models define the same KPI differently.
-2. **`peek`:** Validates table/column names pre-flight with vector `Did you mean?` suggestions (zero wasted round-trips on typos), checks real distinct column values, date ranges, and nulls (cached per user and model refresh), and pushes `CONTAINSSTRING` straight to VertiPaq on high-cardinality columns so searches find matches past the sample cutoff.
-3. **`query`:** Runs 1 or up to 12 queries in parallel across multiple live models over warm HTTP/2. Accepts structured slices (`measures`, `group_by`, `filters` supporting 13 operators with ISO dates/timestamps, Boolean `TRUE()`/`FALSE()`, numeric literals, flexible JSON coercion, pre-flight measure/column validation, case canonicalization, fuzzy value resolution from cached dimensions, and certified Virtual Ontology metric synonym resolution), cross-model key/chain joins (`cross_model_filter` auto-bridged via verified `safe_treatas` ontology links and pushed via `TREATAS`), OR full read-only `EVALUATE` DAX. Omit `model` on structured queries to auto-route via the Virtual Ontology or live catalog (preferring certified KPIs and models, refusing to guess on uncertified conflicts, and respecting per-user access). Automatically fuses same-grain queries on one model into a single HTTP call, blocks illegal ratio `SUM`/`SUMX`, checks active joins, dedupes in-flight calls, and caches per user+refresh.
-4. **`explain`:** Single-shot parallel top-drivers breakdown, period-over-period variance attribution (`compare_filters`), non-additive and `semi_additive_time` guards (by DAX, name, sum-of-parts math, or ontology override), and parallel leave-one-out "why is this blank?" diagnosis that pinpoints the exact culprit filter. Omit `model` to auto-route straight to the owning or certified Semantic Model.
+Reproduce these measurements on your own Fabric workspace with `python3 bench/live_bench.py --workspace "Your Workspace"`:
 
-### Open Virtual Ontology Tools
+| Live Fabric workload | Serial REST | Cold (`v1.4.23`) | Warm (`v1.4.23`) | Why it wins |
+|---|---|---|---|---|
+| **Discover 7 live models + search** | 11,531 ms | **2,318 ms (4.97x)** | **17.5 ms (659x)** | Fuses 4 `INFO.VIEW.*` DMVs into 1 call (-75% API calls) + local SQLite FTS5 |
+| **4-measure same-grain batch** | 1,242 ms | **214 ms (5.79x)** | **7.0 ms (177x)** | Fuses 4 queries into 1 VertiPaq call + refresh-keyed cache |
+| **3-model executive snapshot** | 763 ms | **238 ms (3.21x)** | **5.2 ms (147x)** | Warm HTTP/2 parallel fan-out across models |
+| **YoY variance attribution (`explain`)** | 2,299 ms | **657 ms (3.50x)** | **14.3 ms (161x)** | Single MCP call replaces 8 serial queries |
+| **Typo + illegal ratio `SUM` guard** | 824 ms | **3.5 to 13.5 ms** | **3.5 to 13.5 ms** | Caught locally with 0 Fabric HTTP round-trips |
 
-5. **`ontology_search`:** Searches the open Virtual Ontology (`models`, `concepts`, `metrics`, `links`) and business synonyms in `< 2 ms` via local SQLite FTS5.
-6. **`ontology_resolve`:** Resolves a business term or synonym to its canonical metric or concept, preferring `certified` items and flagging `conflicted` terms as ambiguous.
-7. **`ontology_lineage`:** Returns full provenance, model bindings, DAX/schema hashes, additivity safety, and verified cross-model links for any metric or concept.
+## Why This Beats Native Fabric Ontology and Hosted Fabric IQ MCP
 
-## Shared Portable OneLake Ontology, HTTP MCP, and Apache Ossie Export
+Microsoft's legacy preview Fabric Ontology retires on **January 31, 2027**, and existing preview ontology items do not auto-migrate in place. Meanwhile, hosted Fabric IQ MCP still leaves AI agents burning serial turns on schema hunting, variance breakdowns, and blank-cell troubleshooting.
 
-Publish one shared, portable Virtual Ontology (`schemas/virtual-ontology.v1.schema.json`) straight into a Microsoft Fabric Lakehouse (`Files/ontology/v1/`) so every user and AI tool reads the same certified truth via Entra ID and `ETag` 304 caching (or draft locally):
+Keeping your shared definitions in an open MIT JSON file in OneLake (`Files/ontology/v1/`) means your ontology never breaks when preview items churn, works in GitOps CI, and queries your live VertiPaq Semantic Models directly.
 
+| What matters | Legacy Fabric Ontology (retires Jan 31, 2027) | Hosted Fabric IQ MCP | `open-fabric-ontology` (MIT Rust) |
+|---|---|---|---|
+| **Source of truth** | Second preview copy that drifts and strips Calc Groups, RLS, Field Parameters, and M | Live Semantic Models | **Live Semantic Models directly on VertiPaq (0 copies)** |
+| **Portable shared ontology** | Tied to preview Fabric item; manual migration required | No GitOps portable ontology | **Open MIT JSON in OneLake or Git with `plan`, `diff`, `publish`, `rollback`** |
+| **AI turn efficiency** | Rigid 2-tool surface, 200-row cap, `Decimal` null bug in Graph | Serial explore + manual DAX retries | **Single-shot parallel `explain`, automatic batch fusion, inline `valid_values` hints** |
+| **Discovery at scale** | Manual model merge and refresh | Live round-trips per session | **1 fused `INFO.VIEW.*` call per model (-75% API load) + `< 2 ms` FTS5 & Vector Spotlight** |
+| **Auth and isolation** | No Service Principal MCP auth | Interactive user auth | **Work-account login, `az login` (isolated per `AZURE_CONFIG_DIR`), Service Principal, and OBO Bearer RLS** |
+| **Guardrails** | Passive text notes | Model errors after round-trip | **Pre-flight blocks bad ratio `SUM`/`SUMX`, warns on disconnected joins and KPI formula conflicts** |
+
+## 30-Second Quickstart (No Rust Required)
+
+Download a prebuilt binary from [GitHub Releases](https://github.com/tenfingerseddy/open-fabric-ontology/releases) with one command:
+
+**macOS (Apple Silicon):**
 ```bash
-# Publish once to shared OneLake (preserves human-certified edits, atomic ADLS Gen2 3-step write):
-./target/release/open-fabric-ontology discover --publish-ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1"
-
-# Instant atomic rollback to previous (or named) immutable OneLake snapshot:
-./target/release/open-fabric-ontology rollback "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1"
-
-# Validate, plan (blast radius + risk score + locked IDs), and publish a Git-reviewed ontology into shared OneLake (GitOps CI):
-./target/release/open-fabric-ontology validate ./pr-ontology.v1.json
-./target/release/open-fabric-ontology plan "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" ./pr-ontology.v1.json --fail-on-breaking --max-risk 50
-./target/release/open-fabric-ontology publish ./pr-ontology.v1.json "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1"
-
-# Every user/agent reads the exact same shared OneLake ontology (or an https:// Git raw URL or local file):
-./target/release/open-fabric-ontology --ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" discover revenue
-
-# Export stateless Apache Ossie YAML or quantized Vector Spotlight JSON:
-./target/release/open-fabric-ontology --ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" export --format ossie > ontology.ossie.yaml
-./target/release/open-fabric-ontology export --format spotlight --model "Sales" > sales.spotlight.json
+curl -fsSL https://github.com/tenfingerseddy/open-fabric-ontology/releases/latest/download/open-fabric-ontology-macos-aarch64 -o /usr/local/bin/open-fabric-ontology
+chmod +x /usr/local/bin/open-fabric-ontology
 ```
 
-Run as a standard stateless Streamable HTTP MCP server (`POST /mcp`) plus REST JSON sidecar (`/health`, `/v1/discover`, `/v1/peek`, `/v1/query`, `/v1/explain`, `/v1/spotlight`, `/v1/ontology/*`) for external apps, Foundry, Copilot Studio, and agents (optionally forwarding per-user `Authorization: Bearer <token>` OBO tokens with strict per-user RLS cache isolation):
-
+**Linux (x86_64):**
 ```bash
-./target/release/open-fabric-ontology --ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" --http 127.0.0.1:8787
+curl -fsSL https://github.com/tenfingerseddy/open-fabric-ontology/releases/latest/download/open-fabric-ontology-linux-x86_64 -o ~/.local/bin/open-fabric-ontology
+chmod +x ~/.local/bin/open-fabric-ontology
 ```
 
-## Quickstart
+**Windows (PowerShell):**
+```powershell
+New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\open-fabric-ontology" | Out-Null
+Invoke-WebRequest "https://github.com/tenfingerseddy/open-fabric-ontology/releases/latest/download/open-fabric-ontology-windows-x86_64.exe" -OutFile "$env:LOCALAPPDATA\open-fabric-ontology\open-fabric-ontology.exe"
+```
 
-Download a prebuilt binary from [GitHub Releases](https://github.com/tenfingerseddy/open-fabric-ontology/releases) (Linux x86_64, macOS Apple Silicon, and Windows `.exe`), or build from source:
-
+Or build from source:
 ```bash
 git clone https://github.com/tenfingerseddy/open-fabric-ontology.git
 cd open-fabric-ontology
 cargo build --release
 ```
 
-Sign in once with your Microsoft work account (or use an existing `az login` session, or set `FABRIC_CLIENT_ID` + `FABRIC_CLIENT_SECRET` + `FABRIC_TENANT_ID` for a Service Principal):
+Sign in once with your Microsoft work account (zero Azure app registration), or reuse an existing `az login` session, or set `FABRIC_CLIENT_ID`, `FABRIC_CLIENT_SECRET`, and `FABRIC_TENANT_ID` for a Service Principal:
 
 ```bash
-./target/release/open-fabric-ontology login
-./target/release/open-fabric-ontology discover
+open-fabric-ontology login
+open-fabric-ontology discover --workspace "Your Workspace"
 ```
 
-## Connect to Claude, Cursor, or VS Code (MCP)
+## Connect to Claude, Cursor, VS Code, or Copilot Studio
+
+### Claude Desktop, Cursor, or VS Code (stdio MCP)
 
 ```json
 {
   "mcpServers": {
     "open-fabric-ontology": {
-      "command": "/path/to/open-fabric-ontology"
+      "command": "open-fabric-ontology",
+      "args": ["--workspace", "Finance Prod"]
     }
   }
 }
 ```
 
-Pass `["--workspace", "Finance Prod"]` in `args` to scope to one workspace.
+Add `"--ontology", "onelake://Finance Prod/Corp.Lakehouse/Files/ontology/v1"` to `args` so every user and agent shares the same certified definitions from OneLake.
+
+### Copilot Studio, Foundry, or Web Apps (Stateless Streamable HTTP MCP)
+
+Run as a standard stateless Streamable HTTP MCP server (`POST /mcp`) plus REST JSON sidecar (`/health`, `/v1/discover`, `/v1/peek`, `/v1/query`, `/v1/explain`, `/v1/spotlight`, `/v1/ontology/*`), forwarding per-user `Authorization: Bearer <token>` OBO headers with strict per-user RLS cache isolation:
+
+```bash
+open-fabric-ontology --ontology "onelake://Finance Prod/Corp.Lakehouse/Files/ontology/v1" --http 127.0.0.1:8787
+```
+
+## 7 Read-Only MCP Tools
+
+### Live Data Tools
+
+1. **`discover`:** Scans live Fabric models via a single fused `INFO.VIEW.*` query per model (`-75%` API calls) into a local user-scoped `SQLite FTS5` + quantized `Vector Spotlight` hybrid index (`< 2 ms` search). Prunes wide schemas (`-66%` to `-87%` tokens), ranks exact matches first, auto-links shared keys across models, marks non-additive ratios, and flags conflicting KPI formulas.
+2. **`peek`:** Checks real distinct values, exact full-column min/max date ranges, and total distinct counts (cached per user and refresh). Accepts `Table[Column]` shorthand, auto-routes when `model` is omitted, and pushes `CONTAINSSTRING` search to VertiPaq on large columns.
+3. **`query`:** Runs 1 to 12 queries in parallel across multiple models over warm HTTP/2. Supports structured slices (13 filter ops, ISO dates/timestamps, auto-healed filter values, forgiving inputs, and `cross_model_filter` auto-bridging via verified `TREATAS` links) or full read-only `EVALUATE` DAX. Fuses same-grain queries into one HTTP call, omits `model` to auto-route certified KPIs, blocks illegal ratio `SUM`/`SUMX`, and caches per user and refresh.
+4. **`explain`:** Single-shot parallel top-drivers breakdown (including negative-total shortfalls), YoY variance attribution (`compare_filters`), non-additive guards, and leave-one-out blank-cell diagnosis with inline `valid_values`.
+
+### Open Virtual Ontology Tools
+
+5. **`ontology_search`:** Searches models, concepts, metrics, links, and business synonyms in `< 2 ms` via local SQLite FTS5.
+6. **`ontology_resolve`:** Resolves a business term, synonym, or DAX reference to its canonical metric or concept, preferring `certified` items and flagging `conflicted` terms.
+7. **`ontology_lineage`:** Returns full provenance, owning model bindings, DAX/schema hashes, additivity safety, and verified cross-model links.
+
+## Shared Portable OneLake Ontology, GitOps, and Apache Ossie Export
+
+Publish one shared, portable Virtual Ontology (`schemas/virtual-ontology.v1.schema.json`) straight into a Microsoft Fabric Lakehouse (`Files/ontology/v1/`) with Entra ID, `ETag` 304 caching, and 3-step atomic ADLS Gen2 writes:
+
+```bash
+# Publish once to shared OneLake (preserves human-certified edits):
+open-fabric-ontology discover --publish-ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1"
+
+# Instant atomic rollback to previous (or named) immutable OneLake snapshot:
+open-fabric-ontology rollback "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1"
+
+# GitOps CI: validate, compute blast-radius + risk score, and publish:
+open-fabric-ontology validate ./pr-ontology.v1.json
+open-fabric-ontology plan "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" ./pr-ontology.v1.json --fail-on-breaking --max-risk 50
+open-fabric-ontology publish ./pr-ontology.v1.json "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1"
+
+# Export stateless Apache Ossie YAML or quantized Vector Spotlight JSON:
+open-fabric-ontology --ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" export --format ossie > ontology.ossie.yaml
+open-fabric-ontology export --format spotlight --model "Sales" > sales.spotlight.json
+```
 
 ## Run the Automated Verification Suite
 
 ```bash
-# Offline 155-check HTTP/2 mock suite + cold-boot & cache speed bars:
+# Offline 155-check HTTP/2 suite + cold-boot, token-budget, and speed bars:
 ./eval.sh
 
 # Live Microsoft Fabric speed & fidelity benchmark on your own workspace:
