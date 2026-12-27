@@ -5962,4 +5962,174 @@ async fn regression_live_discover_and_explain_hardening() {
     assert!(!u_schema.relationships[1].is_active);
     assert_eq!(u_schema.refresh_gen, "2026-12-27T08:00:00Z");
     u_srv.abort();
+
+    // 43. Single-call fused UNION explain cuts single-period explain (4->1 HTTP call) and
+    // YoY compare_filters explain (8->1 HTTP call) down to 1 executeQueries call cold and 0 warm,
+    // while falling back cleanly on blank cells or negative-total truncation.
+    let exp_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let exp_calls_srv = exp_calls.clone();
+    let exp_router = axum::Router::new()
+        .route(
+            "/v1/workspaces",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "value": [{ "id": "ws-fuse-exp", "displayName": "FuseExplainWS" }]
+                }))
+            }),
+        )
+        .route(
+            "/v1/workspaces/ws-fuse-exp/semanticModels",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "value": [{ "id": "sm-fuse-exp", "displayName": "FuseSales" }]
+                }))
+            }),
+        )
+        .route(
+            "/v1.0/myorg/groups/ws-fuse-exp/datasets/sm-fuse-exp/refreshes",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({ "value": [{ "endTime": "2026-12-28T00:00:00Z" }] }))
+            }),
+        )
+        .route(
+            "/v1.0/myorg/groups/ws-fuse-exp/datasets/sm-fuse-exp/executeQueries",
+            axum::routing::post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let c = exp_calls_srv.clone();
+                    async move {
+                        let q = body["queries"][0]["query"].as_str().unwrap_or("");
+                        if q.contains("INFO.VIEW.TABLES()") {
+                            return axum::Json(serde_json::json!({
+                                "results": [{
+                                    "tables": [{
+                                        "rows": [
+                                            {"[K]":"T","[A]":"Sales","[B]":"","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                            {"[K]":"T","[A]":"Store","[B]":"","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                            {"[K]":"T","[A]":"Product","[B]":"","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                            {"[K]":"T","[A]":"Date","[B]":"","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                            {"[K]":"C","[A]":"Sales","[B]":"StoreKey","[C]":"Int64","[D]":"","[E]":"1","[F]":"0","[G]":""},
+                                            {"[K]":"C","[A]":"Sales","[B]":"ProductKey","[C]":"Int64","[D]":"","[E]":"1","[F]":"0","[G]":""},
+                                            {"[K]":"C","[A]":"Sales","[B]":"DateKey","[C]":"Int64","[D]":"","[E]":"1","[F]":"0","[G]":""},
+                                            {"[K]":"C","[A]":"Store","[B]":"StoreKey","[C]":"Int64","[D]":"","[E]":"0","[F]":"1","[G]":""},
+                                            {"[K]":"C","[A]":"Store","[B]":"Region","[C]":"String","[D]":"","[E]":"0","[F]":"0","[G]":""},
+                                            {"[K]":"C","[A]":"Product","[B]":"ProductKey","[C]":"Int64","[D]":"","[E]":"0","[F]":"1","[G]":""},
+                                            {"[K]":"C","[A]":"Product","[B]":"Category","[C]":"String","[D]":"","[E]":"0","[F]":"0","[G]":""},
+                                            {"[K]":"C","[A]":"Date","[B]":"DateKey","[C]":"Int64","[D]":"","[E]":"0","[F]":"1","[G]":""},
+                                            {"[K]":"C","[A]":"Date","[B]":"Year","[C]":"Int64","[D]":"","[E]":"0","[F]":"0","[G]":""},
+                                            {"[K]":"M","[A]":"Sales","[B]":"Revenue","[C]":"SUM(Sales[Amt])","[D]":"$#,0","[E]":"","[F]":"","[G]":"0"},
+                                            {"[K]":"R","[A]":"Sales","[B]":"StoreKey","[C]":"Store","[D]":"StoreKey","[E]":"1","[F]":"OneDirection","[G]":""},
+                                            {"[K]":"R","[A]":"Sales","[B]":"ProductKey","[C]":"Product","[D]":"ProductKey","[E]":"1","[F]":"OneDirection","[G]":""},
+                                            {"[K]":"R","[A]":"Sales","[B]":"DateKey","[C]":"Date","[D]":"DateKey","[E]":"1","[F]":"OneDirection","[G]":""}
+                                        ]
+                                    }]
+                                }]
+                            }));
+                        }
+                        c.fetch_add(1, AtomicOrdering::SeqCst);
+                        assert!(q.contains("UNION("), "expected fused UNION explain DAX, got: {q}");
+                        if q.contains("\"P\", \"P\"") {
+                            // YoY fused explain (2025 vs 2024)
+                            return axum::Json(serde_json::json!({
+                                "results": [{
+                                    "tables": [{
+                                        "rows": [
+                                            {"[P]":"C","[D]":"__TOTAL__","[M]":"__TOTAL__","[V]":150.0},
+                                            {"[P]":"P","[D]":"__TOTAL__","[M]":"__TOTAL__","[V]":100.0},
+                                            {"[P]":"C","[D]":"'Store'[Region]","[M]":"South","[V]":120.0},
+                                            {"[P]":"C","[D]":"'Store'[Region]","[M]":"North","[V]":30.0},
+                                            {"[P]":"P","[D]":"'Store'[Region]","[M]":"South","[V]":50.0},
+                                            {"[P]":"P","[D]":"'Store'[Region]","[M]":"North","[V]":50.0},
+                                            {"[P]":"C","[D]":"'Product'[Category]","[M]":"Audio","[V]":90.0},
+                                            {"[P]":"C","[D]":"'Product'[Category]","[M]":"Video","[V]":60.0},
+                                            {"[P]":"P","[D]":"'Product'[Category]","[M]":"Audio","[V]":60.0},
+                                            {"[P]":"P","[D]":"'Product'[Category]","[M]":"Video","[V]":40.0}
+                                        ]
+                                    }]
+                                }]
+                            }));
+                        }
+                        // Single-period fused explain (intentionally unsorted order to verify Rust sorting!)
+                        axum::Json(serde_json::json!({
+                            "results": [{
+                                "tables": [{
+                                    "rows": [
+                                        {"[P]":"C","[D]":"__TOTAL__","[M]":"__TOTAL__","[V]":100.0},
+                                        {"[P]":"C","[D]":"'Store'[Region]","[M]":"North","[V]":25.0},
+                                        {"[P]":"C","[D]":"'Store'[Region]","[M]":"South","[V]":75.0},
+                                        {"[P]":"C","[D]":"'Product'[Category]","[M]":"Audio","[V]":60.0},
+                                        {"[P]":"C","[D]":"'Product'[Category]","[M]":"Video","[V]":40.0}
+                                    ]
+                                }]
+                            }]
+                        }))
+                    }
+                },
+            ),
+        );
+    let e_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let e_addr = e_listener.local_addr().unwrap();
+    let e_srv = tokio::spawn(async move {
+        let _ = axum::serve(e_listener, exp_router).await;
+    });
+    let e_http = FabricClient::build_http_client().unwrap();
+    let e_client = FabricClient::with_bases(
+        e_http.clone(),
+        AuthProvider::with_static_token(e_http, "tok-fuse-exp", "user-fuse-exp"),
+        &format!("http://{e_addr}/v1"),
+        &format!("http://{e_addr}/v1.0/myorg"),
+    );
+    let e_tmp = tempfile::tempdir().unwrap();
+    let e_cache = std::sync::Arc::new(LocalCache::open(&e_tmp.path().join("fuse_exp.db")).unwrap());
+    let e_eng = RouterEngine::new(e_client, e_cache, Some("FuseExplainWS".into()));
+    e_eng.discover(None, None, true).await.unwrap();
+    assert_eq!(exp_calls.load(AtomicOrdering::SeqCst), 0);
+
+    // Cold single-period explain: 1 HTTP call total!
+    let sp_res = e_eng.explain("FuseSales", "Revenue", vec![], vec![], None, 5).await.unwrap();
+    assert_eq!(exp_calls.load(AtomicOrdering::SeqCst), 1, "single-period fused explain must use 1 HTTP call");
+    assert_eq!(sp_res["value"], 100.0);
+    assert_eq!(sp_res["contributors"]["dimension"], "'Product'[Category]");
+    assert_eq!(sp_res["contributors"]["rows"][0]["member"], "Audio");
+    assert_eq!(sp_res["contributors"]["rows"][0]["share_pct"], 60.0);
+    assert_eq!(
+        sp_res["contributors"]["other_dimensions"][0]["top_rows"][0]["member"],
+        "South",
+        "unsorted fused UNION dimension rows must be sorted descending by value"
+    );
+    assert_eq!(sp_res["contributors"]["other_dimensions"][0]["top_rows"][0]["share_pct"], 75.0);
+    // Warm single-period explain: 0 additional HTTP calls!
+    let _ = e_eng.explain("FuseSales", "Revenue", vec![], vec![], None, 5).await.unwrap();
+    assert_eq!(exp_calls.load(AtomicOrdering::SeqCst), 1, "warm single-period fused explain must use 0 HTTP calls");
+
+    // Cold YoY explain: 1 HTTP call total!
+    let yoy_res = e_eng
+        .explain(
+            "FuseSales",
+            "Revenue",
+            vec![FilterSpec { column: "Date[Year]".into(), values: vec!["2025".into()], op: "is".into() }],
+            vec![FilterSpec { column: "Date[Year]".into(), values: vec!["2024".into()], op: "is".into() }],
+            None,
+            5,
+        )
+        .await
+        .unwrap();
+    assert_eq!(exp_calls.load(AtomicOrdering::SeqCst), 2, "YoY fused explain must use 1 HTTP call (total=2)");
+    assert_eq!(yoy_res["delta"], 50.0);
+    assert_eq!(yoy_res["variance_drivers"]["dimension"], "'Store'[Region]");
+    assert_eq!(yoy_res["variance_drivers"]["rows"][0]["member"], "South");
+    assert_eq!(yoy_res["variance_drivers"]["rows"][0]["delta"], 70.0);
+    // Warm YoY explain: 0 additional HTTP calls!
+    let _ = e_eng
+        .explain(
+            "FuseSales",
+            "Revenue",
+            vec![FilterSpec { column: "Date[Year]".into(), values: vec!["2025".into()], op: "is".into() }],
+            vec![FilterSpec { column: "Date[Year]".into(), values: vec!["2024".into()], op: "is".into() }],
+            None,
+            5,
+        )
+        .await
+        .unwrap();
+    assert_eq!(exp_calls.load(AtomicOrdering::SeqCst), 2, "warm YoY fused explain must use 0 HTTP calls");
+    e_srv.abort();
 }

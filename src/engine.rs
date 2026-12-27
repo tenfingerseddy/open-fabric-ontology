@@ -2890,242 +2890,8 @@ impl RouterEngine {
             None
         };
 
-        // 1. Re-derive current (and optional comparison) cell value in parallel
-        let cell_spec = SingleQuerySpec {
-            model: schema.model_name.clone(),
-            measures: vec![measure.name.clone()],
-            filters: filters.clone(),
-            ..Default::default()
-        };
-        let (cell_res, prev_res_opt) = if compare_filters.is_empty() {
-            (self.run_one_query(cell_spec, &[], None).await, None)
-        } else {
-            let prev_spec = SingleQuerySpec {
-                model: schema.model_name.clone(),
-                measures: vec![measure.name.clone()],
-                filters: compare_filters.clone(),
-                ..Default::default()
-            };
-            let (c, p) = tokio::join!(
-                self.run_one_query(cell_spec, &[], None),
-                self.run_one_query(prev_spec, &[], None)
-            );
-            (c, Some(p))
-        };
-        let cell_val = cell_res["rows"]
-            .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|r| r.as_object())
-            .and_then(|o| o.values().next())
-            .cloned()
-            .unwrap_or(Value::Null);
-        let prev_val = prev_res_opt
-            .as_ref()
-            .and_then(|r| r["rows"].as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|r| r.as_object())
-            .and_then(|o| o.values().next())
-            .cloned()
-            .unwrap_or(Value::Null);
-
-        let mut explain_resolved_filters: Vec<Value> = Vec::new();
-        for src in std::iter::once(&cell_res).chain(prev_res_opt.iter()) {
-            if let Some(arr) = src["resolved_filters"].as_array() {
-                for item in arr {
-                    if !explain_resolved_filters.contains(item) {
-                        explain_resolved_filters.push(item.clone());
-                    }
-                }
-            }
-        }
-        let attach_route = |mut v: Value| -> Value {
-            if let Some(ref via) = routed_model_via {
-                v["routed_model_via"] = json!(via);
-            }
-            if !explain_resolved_filters.is_empty() {
-                v["resolved_filters"] = json!(explain_resolved_filters);
-            }
-            v
-        };
-
-        // 2. If blank/null, run parallel leave-one-out why-is-this-blank diagnosis!
-        if cell_val.is_null() {
-            let filter_cols: Vec<String> = filters.iter().map(|f| f.column.clone()).collect();
-            let reach_warnings = check_reachability(&schema, std::slice::from_ref(&measure.name), &filter_cols);
-            let mut checks = Vec::new();
-            checks.push(json!({
-                "check": "relationship_path",
-                "status": if reach_warnings.is_empty() { "ok" } else { "likely_cause" },
-                "finding": if reach_warnings.is_empty() {
-                    "All filter tables have active relationship paths to this measure.".to_string()
-                } else {
-                    reach_warnings.join(" ")
-                }
-            }));
-
-            let mut culprit_filters: Vec<Value> = Vec::new();
-            if filters.is_empty() {
-                checks.push(json!({
-                    "check": "filters_remove_all_rows",
-                    "status": "ok",
-                    "finding": "No explicit filters were applied; the underlying table may be empty or filtered by RLS."
-                }));
-            } else {
-                // Fire unfiltered baseline + leave-one-out probes concurrently in one parallel wave
-                let base_spec = SingleQuerySpec {
-                    model: schema.model_name.clone(),
-                    measures: vec![measure.name.clone()],
-                    ..Default::default()
-                };
-                let loo_futs = (0..filters.len().min(6)).map(|drop_idx| {
-                    let reduced: Vec<FilterSpec> = filters
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| *i != drop_idx)
-                        .map(|(_, f)| f.clone())
-                        .collect();
-                    let spec = SingleQuerySpec {
-                        model: schema.model_name.clone(),
-                        measures: vec![measure.name.clone()],
-                        filters: reduced,
-                        ..Default::default()
-                    };
-                    async move { (drop_idx, self.run_one_query(spec, &[], None).await) }
-                });
-                let (base_res, loo_results) = if filters.len() >= 2 {
-                    tokio::join!(self.run_one_query(base_spec, &[], None), join_all(loo_futs))
-                } else {
-                    (self.run_one_query(base_spec, &[], None).await, Vec::new())
-                };
-                let base_val = first_cell_value(&base_res);
-
-                if base_val.is_null() {
-                    checks.push(json!({
-                        "check": "filters_remove_all_rows",
-                        "status": "ok",
-                        "unfiltered_value": Value::Null,
-                        "finding": "Measure is still blank even with all filters removed; underlying fact rows may be empty or restricted by RLS."
-                    }));
-                } else if filters.len() == 1 {
-                    let f = &filters[0];
-                    culprit_filters.push(json!({
-                        "column": f.column,
-                        "op": f.op,
-                        "values": f.values,
-                        "restored_value": base_val,
-                    }));
-                    checks.push(json!({
-                        "check": "filters_remove_all_rows",
-                        "status": "likely_cause",
-                        "unfiltered_value": base_val,
-                        "finding": format!(
-                            "Filter '{} {} [{}]' removed all rows; removing it restores {}. Check exact spellings with `peek`.",
-                            f.column,
-                            f.op,
-                            f.values.join(", "),
-                            base_val
-                        )
-                    }));
-                } else {
-                    for (idx, res) in loo_results {
-                        let v = first_cell_value(&res);
-                        if !v.is_null() {
-                            let f = &filters[idx];
-                            culprit_filters.push(json!({
-                                "column": f.column,
-                                "op": f.op,
-                                "values": f.values,
-                                "restored_value": v,
-                            }));
-                        }
-                    }
-                    let finding = if culprit_filters.is_empty() {
-                        format!(
-                            "Unfiltered total is {}, so the combination of {} filters has no overlapping rows.",
-                            base_val,
-                            filters.len()
-                        )
-                    } else {
-                        let cols_str: Vec<String> = culprit_filters
-                            .iter()
-                            .filter_map(|c| c["column"].as_str().map(ToString::to_string))
-                            .collect();
-                        format!(
-                            "Removing filter(s) [{}] restores a non-blank value (unfiltered total: {}). Check exact spellings with `peek`.",
-                            cols_str.join(", "),
-                            base_val
-                        )
-                    };
-                    checks.push(json!({
-                        "check": "filters_remove_all_rows",
-                        "status": "likely_cause",
-                        "unfiltered_value": base_val,
-                        "finding": finding,
-                    }));
-                }
-            }
-            // Enrich culprit_filters with up to 12 real valid_values in parallel (from user-scoped cache or 1 fast peek)
-            // so AI agents never need an extra turn calling `peek` to explain valid spellings!
-            if !culprit_filters.is_empty() {
-                let peek_futs = culprit_filters.iter().enumerate().map(|(i, cf)| {
-                    let col = cf["column"].as_str().unwrap_or("").to_string();
-                    let mname = schema.model_name.clone();
-                    async move {
-                        let vals = if let Ok((t, c)) = split_table_column(&col) {
-                            self.peek_inner(&mname, &t, &c, None, 12, false)
-                                .await
-                                .ok()
-                                .and_then(|p| p.get("values").cloned())
-                        } else {
-                            None
-                        };
-                        (i, vals)
-                    }
-                });
-                for (i, vals_opt) in join_all(peek_futs).await {
-                    if let Some(vals) = vals_opt {
-                        culprit_filters[i]["valid_values"] = vals;
-                    }
-                }
-            }
-            checks.push(json!({
-                "check": "rls_advisory",
-                "status": "info",
-                "finding": "Query ran live under your Microsoft Entra identity, so Row-Level Security filters apply automatically."
-            }));
-            return Ok(attach_route(json!({
-                "model": schema.model_name,
-                "measure": measure.name,
-                "expression": measure.expression,
-                "additive": crate::dax::is_measure_additive(&measure),
-                "value": Value::Null,
-                "culprit_filters": culprit_filters,
-                "blank_diagnosis": checks,
-                "elapsed_ms": elapsed_ms(t0),
-            })));
-        }
-
-        // 2b. Short-circuit non-numeric text/date/boolean measures (0 wasted breakdown HTTP calls)
-        if !cell_val.is_number() {
-            return Ok(attach_route(json!({
-                "model": schema.model_name,
-                "measure": measure.name,
-                "expression": measure.expression,
-                "additive": false,
-                "value": cell_val,
-                "contributors": {
-                    "skipped": true,
-                    "reason": format!(
-                        "'{}' returned a non-numeric value; driver share decomposition only applies to numeric measures.",
-                        measure.name
-                    )
-                },
-                "elapsed_ms": elapsed_ms(t0),
-            })));
-        }
-
-        // 3. Refuse misleading sum-of-parts breakdown on non-additive ratios/distinct counts (model OR ontology overlay)
-        //    and block time-axis breakdown on semi_additive_time measures!
+        // Pre-flight check ontology additivity & rank candidate dimensions locally (0 HTTP calls)
+        // so additive single-period and YoY explains can run in 1 fused UNION HTTP call instead of 5-10 calls across 2 waves.
         let ont_safety = self.ontology_metric_safety(&schema.model_id, &measure.name).await;
         let overlay_non_additive = ont_safety
             .as_ref()
@@ -3135,76 +2901,10 @@ impl RouterEngine {
             .as_ref()
             .map(|s| s.additivity == "semi_additive_time")
             .unwrap_or(false);
-        if overlay_semi_additive_time {
-            if let Some(col) = canon_decompose.as_deref() {
-                if is_time_column(&schema, col) {
-                    return Ok(attach_route(json!({
-                        "model": schema.model_name,
-                        "measure": measure.name,
-                        "expression": measure.expression,
-                        "additive": false,
-                        "additivity": "semi_additive_time",
-                        "value": cell_val,
-                        "contributors": {
-                            "skipped": true,
-                            "additive_check": "semi_additive_time_axis",
-                            "reason": format!(
-                                "'{}' is semi_additive_time ({}). Breakdown shares across time column '{}' are refused; break down by an entity dimension instead.",
-                                measure.name,
-                                ont_safety.as_ref().map(|s| s.detected_by.as_str()).unwrap_or("steward"),
-                                col
-                            )
-                        },
-                        "elapsed_ms": elapsed_ms(t0),
-                    })));
-                }
-            }
-        }
-        if !crate::dax::is_measure_additive(&measure) || overlay_non_additive {
-            let reason = if overlay_non_additive {
-                format!(
-                    "'{}' is marked non_additive in the Virtual Ontology ({}). Parts do not sum to the total, so driver shares are refused.",
-                    measure.name,
-                    ont_safety.as_ref().map(|s| s.detected_by.as_str()).unwrap_or("steward")
-                )
-            } else {
-                let source = if measure.expression.trim().is_empty() {
-                    "auto-detected from measure name/description".to_string()
-                } else {
-                    format!("auto-detected from DAX: {}", measure.expression)
-                };
-                format!(
-                    "'{}' is non-additive ({}). Parts do not sum to the total, so driver shares are refused to prevent misleading numbers.",
-                    measure.name, source
-                )
-            };
-            let mut out = json!({
-                "model": schema.model_name,
-                "measure": measure.name,
-                "expression": measure.expression,
-                "additive": false,
-                "value": cell_val,
-                "contributors": {
-                    "skipped": true,
-                    "reason": reason
-                },
-                "elapsed_ms": elapsed_ms(t0),
-            });
-            if !compare_filters.is_empty() {
-                let (cur, prev) = (cell_val.as_f64().unwrap_or(0.0), prev_val.as_f64().unwrap_or(0.0));
-                out["comparison"] = json!({
-                    "previous_value": prev_val,
-                    "delta": ((cur - prev) * 10000.0).round() / 10000.0,
-                });
-            }
-            return Ok(attach_route(out));
-        }
-
-        // 4. Single-shot parallel top-driver fan-out across candidate dimensions!
         let k = top_k.clamp(1, 25);
         let explicit_decompose = canon_decompose.is_some();
-        let candidates: Vec<String> = if let Some(col) = canon_decompose {
-            vec![col]
+        let candidates: Vec<String> = if let Some(ref col) = canon_decompose {
+            vec![col.clone()]
         } else {
             // Skip columns already pinned to a single value by `filters` (they would only echo 1 row at 100%!)
             let pinned_cols: std::collections::HashSet<String> = filters
@@ -3413,6 +3113,349 @@ impl RouterEngine {
             cols
         };
 
+        let explain_cap = if compare_filters.is_empty() {
+            (k * 4).clamp(25, 100)
+        } else {
+            (k * 4).clamp(20, 100)
+        };
+        let semi_time_blocked = overlay_semi_additive_time
+            && canon_decompose
+                .as_deref()
+                .map(|c| is_time_column(&schema, c))
+                .unwrap_or(false);
+        let can_try_fused = crate::dax::is_measure_additive(&measure)
+            && !overlay_non_additive
+            && !semi_time_blocked
+            && !candidates.is_empty();
+        let fused_hit = if can_try_fused {
+            self.try_fused_explain(
+                &schema,
+                &measure.name,
+                &candidates,
+                &filters,
+                &compare_filters,
+                explain_cap,
+            )
+            .await
+        } else {
+            None
+        };
+
+        // 1. Re-derive current (and optional comparison) cell value in parallel (skipped when fused UNION hit!)
+        let (cell_val, prev_val, prev_res_opt, explain_resolved_filters, fused_single, fused_var) =
+            if let Some(fused) = fused_hit {
+                (
+                    fused.cur_total,
+                    fused.prev_total,
+                    None,
+                    Vec::new(),
+                    Some(fused.single_results),
+                    Some(fused.var_results),
+                )
+            } else {
+                let cell_spec = SingleQuerySpec {
+                    model: schema.model_name.clone(),
+                    measures: vec![measure.name.clone()],
+                    filters: filters.clone(),
+                    ..Default::default()
+                };
+                let (cell_res, prev_res_opt) = if compare_filters.is_empty() {
+                    (self.run_one_query(cell_spec, &[], None).await, None)
+                } else {
+                    let prev_spec = SingleQuerySpec {
+                        model: schema.model_name.clone(),
+                        measures: vec![measure.name.clone()],
+                        filters: compare_filters.clone(),
+                        ..Default::default()
+                    };
+                    let (c, p) = tokio::join!(
+                        self.run_one_query(cell_spec, &[], None),
+                        self.run_one_query(prev_spec, &[], None)
+                    );
+                    (c, Some(p))
+                };
+                let cv = cell_res["rows"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|r| r.as_object())
+                    .and_then(|o| o.values().next())
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let pv = prev_res_opt
+                    .as_ref()
+                    .and_then(|r| r["rows"].as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|r| r.as_object())
+                    .and_then(|o| o.values().next())
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let mut resolved: Vec<Value> = Vec::new();
+                for src in std::iter::once(&cell_res).chain(prev_res_opt.iter()) {
+                    if let Some(arr) = src["resolved_filters"].as_array() {
+                        for item in arr {
+                            if !resolved.contains(item) {
+                                resolved.push(item.clone());
+                            }
+                        }
+                    }
+                }
+                (cv, pv, prev_res_opt, resolved, None, None)
+            };
+        let attach_route = |mut v: Value| -> Value {
+            if let Some(ref via) = routed_model_via {
+                v["routed_model_via"] = json!(via);
+            }
+            if !explain_resolved_filters.is_empty() {
+                v["resolved_filters"] = json!(explain_resolved_filters);
+            }
+            v
+        };
+
+        // 2. If blank/null, run parallel leave-one-out why-is-this-blank diagnosis!
+        if cell_val.is_null() {
+            let filter_cols: Vec<String> = filters.iter().map(|f| f.column.clone()).collect();
+            let reach_warnings = check_reachability(&schema, std::slice::from_ref(&measure.name), &filter_cols);
+            let mut checks = Vec::new();
+            checks.push(json!({
+                "check": "relationship_path",
+                "status": if reach_warnings.is_empty() { "ok" } else { "likely_cause" },
+                "finding": if reach_warnings.is_empty() {
+                    "All filter tables have active relationship paths to this measure.".to_string()
+                } else {
+                    reach_warnings.join(" ")
+                }
+            }));
+
+            let mut culprit_filters: Vec<Value> = Vec::new();
+            if filters.is_empty() {
+                checks.push(json!({
+                    "check": "filters_remove_all_rows",
+                    "status": "ok",
+                    "finding": "No explicit filters were applied; the underlying table may be empty or filtered by RLS."
+                }));
+            } else {
+                // Fire unfiltered baseline + leave-one-out probes concurrently in one parallel wave
+                let base_spec = SingleQuerySpec {
+                    model: schema.model_name.clone(),
+                    measures: vec![measure.name.clone()],
+                    ..Default::default()
+                };
+                let loo_futs = (0..filters.len().min(6)).map(|drop_idx| {
+                    let reduced: Vec<FilterSpec> = filters
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != drop_idx)
+                        .map(|(_, f)| f.clone())
+                        .collect();
+                    let spec = SingleQuerySpec {
+                        model: schema.model_name.clone(),
+                        measures: vec![measure.name.clone()],
+                        filters: reduced,
+                        ..Default::default()
+                    };
+                    async move { (drop_idx, self.run_one_query(spec, &[], None).await) }
+                });
+                let (base_res, loo_results) = if filters.len() >= 2 {
+                    tokio::join!(self.run_one_query(base_spec, &[], None), join_all(loo_futs))
+                } else {
+                    (self.run_one_query(base_spec, &[], None).await, Vec::new())
+                };
+                let base_val = first_cell_value(&base_res);
+
+                if base_val.is_null() {
+                    checks.push(json!({
+                        "check": "filters_remove_all_rows",
+                        "status": "ok",
+                        "unfiltered_value": Value::Null,
+                        "finding": "Measure is still blank even with all filters removed; underlying fact rows may be empty or restricted by RLS."
+                    }));
+                } else if filters.len() == 1 {
+                    let f = &filters[0];
+                    culprit_filters.push(json!({
+                        "column": f.column,
+                        "op": f.op,
+                        "values": f.values,
+                        "restored_value": base_val,
+                    }));
+                    checks.push(json!({
+                        "check": "filters_remove_all_rows",
+                        "status": "likely_cause",
+                        "unfiltered_value": base_val,
+                        "finding": format!(
+                            "Filter '{} {} [{}]' removed all rows; removing it restores {}. Check exact spellings with `peek`.",
+                            f.column,
+                            f.op,
+                            f.values.join(", "),
+                            base_val
+                        )
+                    }));
+                } else {
+                    for (idx, res) in loo_results {
+                        let v = first_cell_value(&res);
+                        if !v.is_null() {
+                            let f = &filters[idx];
+                            culprit_filters.push(json!({
+                                "column": f.column,
+                                "op": f.op,
+                                "values": f.values,
+                                "restored_value": v,
+                            }));
+                        }
+                    }
+                    let finding = if culprit_filters.is_empty() {
+                        format!(
+                            "Unfiltered total is {}, so the combination of {} filters has no overlapping rows.",
+                            base_val,
+                            filters.len()
+                        )
+                    } else {
+                        let cols_str: Vec<String> = culprit_filters
+                            .iter()
+                            .filter_map(|c| c["column"].as_str().map(ToString::to_string))
+                            .collect();
+                        format!(
+                            "Removing filter(s) [{}] restores a non-blank value (unfiltered total: {}). Check exact spellings with `peek`.",
+                            cols_str.join(", "),
+                            base_val
+                        )
+                    };
+                    checks.push(json!({
+                        "check": "filters_remove_all_rows",
+                        "status": "likely_cause",
+                        "unfiltered_value": base_val,
+                        "finding": finding,
+                    }));
+                }
+            }
+            // Enrich culprit_filters with up to 12 real valid_values in parallel (from user-scoped cache or 1 fast peek)
+            // so AI agents never need an extra turn calling `peek` to explain valid spellings!
+            if !culprit_filters.is_empty() {
+                let peek_futs = culprit_filters.iter().enumerate().map(|(i, cf)| {
+                    let col = cf["column"].as_str().unwrap_or("").to_string();
+                    let mname = schema.model_name.clone();
+                    async move {
+                        let vals = if let Ok((t, c)) = split_table_column(&col) {
+                            self.peek_inner(&mname, &t, &c, None, 12, false)
+                                .await
+                                .ok()
+                                .and_then(|p| p.get("values").cloned())
+                        } else {
+                            None
+                        };
+                        (i, vals)
+                    }
+                });
+                for (i, vals_opt) in join_all(peek_futs).await {
+                    if let Some(vals) = vals_opt {
+                        culprit_filters[i]["valid_values"] = vals;
+                    }
+                }
+            }
+            checks.push(json!({
+                "check": "rls_advisory",
+                "status": "info",
+                "finding": "Query ran live under your Microsoft Entra identity, so Row-Level Security filters apply automatically."
+            }));
+            return Ok(attach_route(json!({
+                "model": schema.model_name,
+                "measure": measure.name,
+                "expression": measure.expression,
+                "additive": crate::dax::is_measure_additive(&measure),
+                "value": Value::Null,
+                "culprit_filters": culprit_filters,
+                "blank_diagnosis": checks,
+                "elapsed_ms": elapsed_ms(t0),
+            })));
+        }
+
+        // 2b. Short-circuit non-numeric text/date/boolean measures (0 wasted breakdown HTTP calls)
+        if !cell_val.is_number() {
+            return Ok(attach_route(json!({
+                "model": schema.model_name,
+                "measure": measure.name,
+                "expression": measure.expression,
+                "additive": false,
+                "value": cell_val,
+                "contributors": {
+                    "skipped": true,
+                    "reason": format!(
+                        "'{}' returned a non-numeric value; driver share decomposition only applies to numeric measures.",
+                        measure.name
+                    )
+                },
+                "elapsed_ms": elapsed_ms(t0),
+            })));
+        }
+
+        // 3. Refuse misleading sum-of-parts breakdown on non-additive ratios/distinct counts (model OR ontology overlay)
+        //    and block time-axis breakdown on semi_additive_time measures!
+        if overlay_semi_additive_time {
+            if let Some(col) = canon_decompose.as_deref() {
+                if is_time_column(&schema, col) {
+                    return Ok(attach_route(json!({
+                        "model": schema.model_name,
+                        "measure": measure.name,
+                        "expression": measure.expression,
+                        "additive": false,
+                        "additivity": "semi_additive_time",
+                        "value": cell_val,
+                        "contributors": {
+                            "skipped": true,
+                            "additive_check": "semi_additive_time_axis",
+                            "reason": format!(
+                                "'{}' is semi_additive_time ({}). Breakdown shares across time column '{}' are refused; break down by an entity dimension instead.",
+                                measure.name,
+                                ont_safety.as_ref().map(|s| s.detected_by.as_str()).unwrap_or("steward"),
+                                col
+                            )
+                        },
+                        "elapsed_ms": elapsed_ms(t0),
+                    })));
+                }
+            }
+        }
+        if !crate::dax::is_measure_additive(&measure) || overlay_non_additive {
+            let reason = if overlay_non_additive {
+                format!(
+                    "'{}' is marked non_additive in the Virtual Ontology ({}). Parts do not sum to the total, so driver shares are refused.",
+                    measure.name,
+                    ont_safety.as_ref().map(|s| s.detected_by.as_str()).unwrap_or("steward")
+                )
+            } else {
+                let source = if measure.expression.trim().is_empty() {
+                    "auto-detected from measure name/description".to_string()
+                } else {
+                    format!("auto-detected from DAX: {}", measure.expression)
+                };
+                format!(
+                    "'{}' is non-additive ({}). Parts do not sum to the total, so driver shares are refused to prevent misleading numbers.",
+                    measure.name, source
+                )
+            };
+            let mut out = json!({
+                "model": schema.model_name,
+                "measure": measure.name,
+                "expression": measure.expression,
+                "additive": false,
+                "value": cell_val,
+                "contributors": {
+                    "skipped": true,
+                    "reason": reason
+                },
+                "elapsed_ms": elapsed_ms(t0),
+            });
+            if !compare_filters.is_empty() {
+                let (cur, prev) = (cell_val.as_f64().unwrap_or(0.0), prev_val.as_f64().unwrap_or(0.0));
+                out["comparison"] = json!({
+                    "previous_value": prev_val,
+                    "delta": ((cur - prev) * 10000.0).round() / 10000.0,
+                });
+            }
+            return Ok(attach_route(out));
+        }
+
+        // 4. Single-shot top-driver & variance attribution (using fused 1-call UNION result when available,
+        //    else parallel per-dimension fallback).
         let total_num = cell_val.as_f64().unwrap_or(0.0);
 
         // 4a. Period-over-period variance driver attribution when `compare_filters` is provided!
@@ -3425,45 +3468,49 @@ impl RouterEngine {
             } else {
                 None
             };
-            let var_cap = (k * 4).clamp(20, 100);
-            let var_futs = candidates.iter().map(|dim| {
-                let s_cur = SingleQuerySpec {
-                    model: schema.model_name.clone(),
-                    measures: vec![measure.name.clone()],
-                    group_by: vec![dim.clone()],
-                    filters: filters.clone(),
-                    top: Some(var_cap),
-                    sort_by: Some(measure.name.clone()),
-                    descending: total_num >= 0.0,
-                    max_rows: var_cap,
-                    ..Default::default()
-                };
-                let s_prev = SingleQuerySpec {
-                    model: schema.model_name.clone(),
-                    measures: vec![measure.name.clone()],
-                    group_by: vec![dim.clone()],
-                    filters: compare_filters.clone(),
-                    top: Some(var_cap),
-                    sort_by: Some(measure.name.clone()),
-                    descending: prev_num >= 0.0,
-                    max_rows: var_cap,
-                    ..Default::default()
-                };
-                async move {
-                    if prev_is_blank {
-                        // Comparison total is already blank/null: skip wasted per-dimension comparison queries
-                        let rc = self.run_one_query(s_cur, &[], None).await;
-                        (dim.clone(), rc, json!({ "ok": true, "rows": [] }))
-                    } else {
-                        let (rc, rp) = tokio::join!(
-                            self.run_one_query(s_cur, &[], None),
-                            self.run_one_query(s_prev, &[], None)
-                        );
-                        (dim.clone(), rc, rp)
+            let var_cap = explain_cap;
+            let var_results = if let Some(pre) = fused_var {
+                pre
+            } else {
+                let var_futs = candidates.iter().map(|dim| {
+                    let s_cur = SingleQuerySpec {
+                        model: schema.model_name.clone(),
+                        measures: vec![measure.name.clone()],
+                        group_by: vec![dim.clone()],
+                        filters: filters.clone(),
+                        top: Some(var_cap),
+                        sort_by: Some(measure.name.clone()),
+                        descending: total_num >= 0.0,
+                        max_rows: var_cap,
+                        ..Default::default()
+                    };
+                    let s_prev = SingleQuerySpec {
+                        model: schema.model_name.clone(),
+                        measures: vec![measure.name.clone()],
+                        group_by: vec![dim.clone()],
+                        filters: compare_filters.clone(),
+                        top: Some(var_cap),
+                        sort_by: Some(measure.name.clone()),
+                        descending: prev_num >= 0.0,
+                        max_rows: var_cap,
+                        ..Default::default()
+                    };
+                    async move {
+                        if prev_is_blank {
+                            // Comparison total is already blank/null: skip wasted per-dimension comparison queries
+                            let rc = self.run_one_query(s_cur, &[], None).await;
+                            (dim.clone(), rc, json!({ "ok": true, "rows": [] }))
+                        } else {
+                            let (rc, rp) = tokio::join!(
+                                self.run_one_query(s_cur, &[], None),
+                                self.run_one_query(s_prev, &[], None)
+                            );
+                            (dim.clone(), rc, rp)
+                        }
                     }
-                }
-            });
-            let var_results = join_all(var_futs).await;
+                });
+                join_all(var_futs).await
+            };
 
             let mut best_dim = String::new();
             let mut best_abs_cov = -1.0f64;
@@ -3607,23 +3654,27 @@ impl RouterEngine {
         // Fetch up to `fetch_k` (>= 25) rows so complete breakdowns on typical 6-24 member executive
         // dimensions (e.g. Category, Region, Department) prove sum-of-parts additivity exactly
         // (catching hidden-DAX DISTINCTCOUNT measures) while still returning only `top_k` rows.
-        let fetch_k = (k * 4).clamp(25, 100);
-        let fan_futs = candidates.iter().map(|dim| {
-            let spec = SingleQuerySpec {
-                model: schema.model_name.clone(),
-                measures: vec![measure.name.clone()],
-                group_by: vec![dim.clone()],
-                filters: filters.clone(),
-                cross_model_filter: None,
-                top: Some(fetch_k),
-                sort_by: Some(measure.name.clone()),
-                descending: total_num >= 0.0,
-                max_rows: fetch_k,
-                dax: None,
-            };
-            async move { (dim.clone(), self.run_one_query(spec, &[], None).await) }
-        });
-        let fan_results = join_all(fan_futs).await;
+        let fetch_k = explain_cap;
+        let fan_results = if let Some(pre) = fused_single {
+            pre
+        } else {
+            let fan_futs = candidates.iter().map(|dim| {
+                let spec = SingleQuerySpec {
+                    model: schema.model_name.clone(),
+                    measures: vec![measure.name.clone()],
+                    group_by: vec![dim.clone()],
+                    filters: filters.clone(),
+                    cross_model_filter: None,
+                    top: Some(fetch_k),
+                    sort_by: Some(measure.name.clone()),
+                    descending: total_num >= 0.0,
+                    max_rows: fetch_k,
+                    dax: None,
+                };
+                async move { (dim.clone(), self.run_one_query(spec, &[], None).await) }
+            });
+            join_all(fan_futs).await
+        };
 
         let mut best_dim = String::new();
         let mut best_score = -1.0f64;
@@ -3780,6 +3831,57 @@ impl RouterEngine {
             "contributors": contrib,
             "elapsed_ms": elapsed_ms(t0),
         })))
+    }
+
+    /// Execute a single-call fused `UNION(SELECTCOLUMNS(...))` DAX query for `explain`,
+    /// replacing 5 (single-period) or 10 (YoY) HTTP calls across 2 waves with 1 call (0 warm).
+    /// Returns `None` on blank/typo/negative-truncated/unsupported responses so `explain` falls back cleanly.
+    async fn try_fused_explain(
+        &self,
+        schema: &ModelSchema,
+        measure_name: &str,
+        candidates: &[String],
+        filters: &[FilterSpec],
+        compare_filters: &[FilterSpec],
+        cap: usize,
+    ) -> Option<FusedExplainResult> {
+        let dax = crate::dax::build_fused_explain_dax(
+            schema,
+            measure_name,
+            candidates,
+            filters,
+            compare_filters,
+            cap,
+            true,
+        )
+        .ok()?;
+        let user_hash = self.fabric.auth().user_hash().await.ok()?;
+        let dax_hash = sha256_hex(&dax);
+        let is_yoy = !compare_filters.is_empty();
+
+        if let Some(cached_rows) = self.cache.get_query_rows(
+            &user_hash,
+            &schema.model_id,
+            &schema.refresh_gen,
+            &dax_hash,
+        ) {
+            return parse_fused_explain_rows(&cached_rows, measure_name, candidates, is_yoy, cap);
+        }
+
+        let fetched = self
+            .fabric
+            .execute_dax(&schema.workspace_id, &schema.model_id, &dax)
+            .await
+            .ok()?;
+        let parsed = parse_fused_explain_rows(&fetched, measure_name, candidates, is_yoy, cap)?;
+        let _ = self.cache.put_query_rows(
+            &user_hash,
+            &schema.model_id,
+            &schema.refresh_gen,
+            &dax_hash,
+            &fetched,
+        );
+        Some(parsed)
     }
 
     /// Auto-draft a schema-valid Virtual Ontology + companion Gap Queue from live models,
@@ -4410,4 +4512,132 @@ pub fn bfs_chain_ids(edges: &[(String, String)], start_id: &str, max_hops: usize
         frontier = next;
     }
     out.into_iter().collect()
+}
+
+struct FusedExplainResult {
+    cur_total: Value,
+    prev_total: Value,
+    single_results: Vec<(String, Value)>,
+    var_results: Vec<(String, Value, Value)>,
+}
+
+fn parse_fused_explain_rows(
+    rows: &[serde_json::Map<String, Value>],
+    measure_name: &str,
+    candidates: &[String],
+    is_yoy: bool,
+    cap: usize,
+) -> Option<FusedExplainResult> {
+    let mut saw_marker = false;
+    let mut cur_total: Option<Value> = None;
+    let mut prev_total: Option<Value> = None;
+    let mut cur_dims: std::collections::HashMap<String, Vec<(String, Value)>> =
+        std::collections::HashMap::new();
+    let mut prev_dims: std::collections::HashMap<String, Vec<(String, Value)>> =
+        std::collections::HashMap::new();
+
+    for r in rows {
+        let period = r.get("P").and_then(|v| v.as_str())?;
+        let dim = r.get("D").and_then(|v| v.as_str())?;
+        if !matches!(period, "C" | "P") {
+            continue;
+        }
+        saw_marker = true;
+        let val = r.get("V").cloned().unwrap_or(Value::Null);
+        if dim == "__TOTAL__" {
+            if period == "C" {
+                cur_total = Some(val);
+            } else {
+                prev_total = Some(val);
+            }
+            continue;
+        }
+        let member = r
+            .get("M")
+            .and_then(|v| v.as_str())
+            .unwrap_or("(Blank)")
+            .to_string();
+        if period == "C" {
+            cur_dims.entry(dim.to_string()).or_default().push((member, val));
+        } else {
+            prev_dims.entry(dim.to_string()).or_default().push((member, val));
+        }
+    }
+
+    if !saw_marker {
+        return None;
+    }
+    let cur_val = cur_total?;
+    let cur_num = cur_val.as_f64()?;
+    if !cur_num.is_finite() {
+        return None;
+    }
+
+    let prev_val = if is_yoy {
+        let pv = prev_total?;
+        let pn = pv.as_f64()?;
+        if !pn.is_finite() {
+            return None;
+        }
+        pv
+    } else {
+        Value::Null
+    };
+    let prev_num = prev_val.as_f64().unwrap_or(0.0);
+
+    // Negative-total safety: if the fused query ran TOPN DESC and a negative-total period
+    // hit `cap` rows on any candidate dimension, fall back so TOPN ASC captures true shortfalls.
+    if cur_num < 0.0 && cur_dims.values().any(|v| v.len() >= cap) {
+        return None;
+    }
+    if is_yoy && prev_num < 0.0 && prev_dims.values().any(|v| v.len() >= cap) {
+        return None;
+    }
+
+    let sort_and_pack = |dim: &str, mut pairs: Vec<(String, Value)>, descending: bool| -> Value {
+        pairs.sort_by(|a, b| {
+            let va = a.1.as_f64().unwrap_or(0.0);
+            let vb = b.1.as_f64().unwrap_or(0.0);
+            let ord = if descending {
+                vb.partial_cmp(&va)
+            } else {
+                va.partial_cmp(&vb)
+            }
+            .unwrap_or(std::cmp::Ordering::Equal);
+            ord.then_with(|| a.0.cmp(&b.0))
+        });
+        let (_, col_only) = split_table_column(dim).unwrap_or_else(|_| (String::new(), dim.to_string()));
+        let packed: Vec<Value> = pairs
+            .into_iter()
+            .map(|(m, v)| {
+                let mut obj = serde_json::Map::new();
+                obj.insert(col_only.clone(), Value::String(m));
+                obj.insert(measure_name.to_string(), v);
+                Value::Object(obj)
+            })
+            .collect();
+        json!({ "ok": true, "rows": packed })
+    };
+
+    let mut single_results = Vec::new();
+    let mut var_results = Vec::new();
+    if is_yoy {
+        for dim in candidates {
+            let rc = sort_and_pack(dim, cur_dims.remove(dim).unwrap_or_default(), cur_num >= 0.0);
+            let rp = sort_and_pack(dim, prev_dims.remove(dim).unwrap_or_default(), prev_num >= 0.0);
+            var_results.push((dim.clone(), rc, rp));
+        }
+    } else {
+        for dim in candidates {
+            let rc = sort_and_pack(dim, cur_dims.remove(dim).unwrap_or_default(), cur_num >= 0.0);
+            single_results.push((dim.clone(), rc));
+        }
+    }
+
+    Some(FusedExplainResult {
+        cur_total: cur_val,
+        prev_total: prev_val,
+        single_results,
+        var_results,
+    })
 }

@@ -714,6 +714,66 @@ pub fn build_structured_dax(
     Ok((dax, stmt))
 }
 
+/// Build a single-call fused `UNION(SELECTCOLUMNS(...))` DAX query for `explain`.
+/// Fetches period total(s) (`D = "__TOTAL__"`) and all candidate dimension breakdowns in
+/// 1 Power BI `executeQueries` HTTP call instead of 5 (single-period) or 10 (YoY) calls across 2 waves.
+pub fn build_fused_explain_dax(
+    schema: &ModelSchema,
+    measure_name: &str,
+    candidates: &[String],
+    filters: &[FilterSpec],
+    compare_filters: &[FilterSpec],
+    cap: usize,
+    descending: bool,
+) -> Result<String> {
+    if candidates.is_empty() {
+        bail!("At least one candidate dimension is required for fused explain.");
+    }
+    let cap = cap.clamp(1, 1000);
+    let dir = if descending { "DESC" } else { "ASC" };
+    let mut branches: Vec<String> = Vec::new();
+
+    let mut append_period = |period_tag: &str, p_filters: &[FilterSpec]| -> Result<()> {
+        let mut f_exprs: Vec<String> = Vec::new();
+        for f in p_filters {
+            if let Some(expr) = build_filter_expr(schema, f)? {
+                f_exprs.push(expr);
+            }
+        }
+        let q_tag = quote_dax_str(period_tag);
+        if f_exprs.is_empty() {
+            branches.push(format!(
+                "ROW(\"P\", {q_tag}, \"D\", \"__TOTAL__\", \"M\", \"__TOTAL__\", \"V\", [{measure_name}])"
+            ));
+        } else {
+            let f_join = f_exprs.join(", ");
+            branches.push(format!(
+                "SELECTCOLUMNS(SUMMARIZECOLUMNS({f_join}, \"__V\", [{measure_name}]), \"P\", {q_tag}, \"D\", \"__TOTAL__\", \"M\", \"__TOTAL__\", \"V\", [__V])"
+            ));
+        }
+        for dim in candidates {
+            let (t, c) = split_table_column(dim)?;
+            let col_ref = format!("{}[{}]", quote_table(&t), c);
+            let mut sc_args = vec![col_ref.clone()];
+            sc_args.extend(f_exprs.iter().cloned());
+            sc_args.push(format!("\"__V\", [{measure_name}]"));
+            let q_dim = quote_dax_str(dim);
+            branches.push(format!(
+                "SELECTCOLUMNS(TOPN({cap}, SUMMARIZECOLUMNS({}), [__V], {dir}), \"P\", {q_tag}, \"D\", {q_dim}, \"M\", IF(ISBLANK({col_ref}), \"(Blank)\", \"\" & {col_ref}), \"V\", [__V])",
+                sc_args.join(", ")
+            ));
+        }
+        Ok(())
+    };
+
+    append_period("C", filters)?;
+    if !compare_filters.is_empty() {
+        append_period("P", compare_filters)?;
+    }
+
+    Ok(format!("EVALUATE\nUNION(\n  {}\n)", branches.join(",\n  ")))
+}
+
 /// Detect shared join keys across live models automatically (zero config).
 pub fn discover_shared_keys(models: &[ModelSchema]) -> BTreeMap<String, Vec<String>> {
     let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
