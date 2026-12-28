@@ -21,6 +21,7 @@ use std::time::Duration;
 
 const ONELAKE_DFS_HOST: &str = "https://onelake.dfs.fabric.microsoft.com";
 const FORBIDDEN_DATA_KEYS: &[&str] = &["rawDax", "rows", "cells", "sampleValues", "distinctValues"];
+const MAX_CHECKPOINTS: usize = 50;
 static WRITE_NONCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +87,20 @@ impl OntologySource {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointMeta {
+    pub name: String,
+    pub version: String,
+    pub sha256: String,
+    #[serde(alias = "created_at")]
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator: Option<String>,
+    #[serde(default, alias = "note", skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OntologyPointer {
@@ -96,7 +111,12 @@ pub struct OntologyPointer {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promotion_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoints: Vec<CheckpointMeta>,
 }
+
+/// Type alias for the versioned OneLake `current.json` manifest.
+pub type OneLakeManifest = OntologyPointer;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -435,6 +455,27 @@ pub async fn put_onelake_adls_json(
     stage_result
 }
 
+fn validate_checkpoint_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Checkpoint name cannot be empty");
+    }
+    if trimmed.len() > 80 {
+        bail!("Checkpoint name '{}' exceeds 80-character limit", trimmed);
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        bail!(
+            "Invalid checkpoint name '{}': must not contain '/', '\\\\', '..', or control characters",
+            trimmed
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Publish an immutable `VirtualOntology` snapshot (+ optional companion Gap Queue),
 /// atomically promote `current.json` using optimistic ETag concurrency, and append an audit event
 /// in the shared OneLake `Files/ontology/v1/` layout.
@@ -446,32 +487,72 @@ pub async fn publish_onelake_v1(
     gaps: Option<&GapQueue>,
     actor: &str,
 ) -> Result<Value> {
+    publish_onelake_v1_with_checkpoint(http, auth, base_url, ont, gaps, actor, None, None, None)
+        .await
+}
+
+/// Atomic OneLake publish with optional named version checkpoint (`checkpoint_name`, `checkpoint_note`, `creator`).
+/// Keeps up to 50 latest named checkpoints in `current.json` (`OntologyPointer::checkpoints`) while remaining
+/// 100% backward-compatible with older OneLake manifests that omit `checkpoints`.
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_onelake_v1_with_checkpoint(
+    http: &Client,
+    auth: &AuthProvider,
+    base_url: &str,
+    ont: &VirtualOntology,
+    gaps: Option<&GapQueue>,
+    actor: &str,
+    checkpoint_name: Option<&str>,
+    checkpoint_note: Option<&str>,
+    creator: Option<&str>,
+) -> Result<Value> {
+    let cp_name_opt = checkpoint_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_checkpoint_name)
+        .transpose()?;
+    let cp_note_opt = checkpoint_note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let cp_creator_opt = creator
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
     let base = base_url.trim_end_matches('/');
     let tok = auth
         .token(STORAGE_RESOURCE)
         .await
         .context("Failed to acquire Azure Storage token (https://storage.azure.com/.default) for OneLake publish")?;
 
-    // Check existing current.json for optimistic concurrency (ETag) & previousVersion chain
+    // Check existing current.json for optimistic concurrency (ETag), previousVersion chain, & existing checkpoints
     let ptr_url = format!("{base}/current.json");
     let prev_resp = http.get(&ptr_url).bearer_auth(&tok).send().await?;
-    let (prev_version, expected_etag): (Option<String>, Option<Option<String>>) =
-        if prev_resp.status().as_u16() == 404 {
-            (None, Some(None))
-        } else if prev_resp.status().is_success() {
-            let etag = prev_resp
-                .headers()
-                .get(reqwest::header::ETAG)
-                .and_then(|v| v.to_str().ok())
-                .map(ToString::to_string);
-            let prev_ptr: OntologyPointer = prev_resp.json().await?;
-            (Some(prev_ptr.current_version), etag.map(Some))
-        } else {
-            bail!(
-                "OneLake pre-publish read current.json failed with HTTP {}",
-                prev_resp.status()
-            );
-        };
+    let (prev_version, expected_etag, mut checkpoints): (
+        Option<String>,
+        Option<Option<String>>,
+        Vec<CheckpointMeta>,
+    ) = if prev_resp.status().as_u16() == 404 {
+        (None, Some(None), Vec::new())
+    } else if prev_resp.status().is_success() {
+        let etag = prev_resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        let prev_ptr: OntologyPointer = prev_resp.json().await?;
+        (
+            Some(prev_ptr.current_version),
+            etag.map(Some),
+            prev_ptr.checkpoints,
+        )
+    } else {
+        bail!(
+            "OneLake pre-publish read current.json failed with HTTP {}",
+            prev_resp.status()
+        );
+    };
 
     let safe_ver = encode_component(&ont.version);
     let snap_url = format!("{base}/snapshots/{safe_ver}/ontology.json");
@@ -487,12 +568,41 @@ pub async fn publish_onelake_v1(
     }
 
     let now = chrono::Utc::now().to_rfc3339();
+    let snap_sha256 = ont.sha256.clone().unwrap_or_else(|| {
+        crate::auth::sha256_hex(&serde_json::to_string(ont).unwrap_or_default())
+    });
+
+    let mut recorded_cp: Option<CheckpointMeta> = None;
+    let mut cp_action = "";
+    if let Some(cp_name) = cp_name_opt {
+        let existed = checkpoints
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(&cp_name));
+        checkpoints.retain(|c| !c.name.eq_ignore_ascii_case(&cp_name));
+        let meta = CheckpointMeta {
+            name: cp_name,
+            version: ont.version.clone(),
+            sha256: snap_sha256,
+            created_at: now.clone(),
+            creator: cp_creator_opt.or_else(|| Some(actor.to_string())),
+            description: cp_note_opt,
+        };
+        checkpoints.push(meta.clone());
+        if checkpoints.len() > MAX_CHECKPOINTS {
+            let drop_n = checkpoints.len() - MAX_CHECKPOINTS;
+            checkpoints.drain(0..drop_n);
+        }
+        recorded_cp = Some(meta);
+        cp_action = if existed { "updated" } else { "created" };
+    }
+
     let pointer = OntologyPointer {
         schema_version: ont.schema_version.clone(),
         current_version: ont.version.clone(),
         previous_version: prev_version.clone(),
         updated_at: now.clone(),
         promotion_source: Some("router_publish".to_string()),
+        checkpoints: checkpoints.clone(),
     };
     let ptr_val = serde_json::to_value(&pointer)?;
     let etag_ref = expected_etag.as_ref().map(|inner| inner.as_deref());
@@ -504,6 +614,10 @@ pub async fn publish_onelake_v1(
         chrono::Utc::now().timestamp_millis(),
         WRITE_NONCE.fetch_add(1, Ordering::Relaxed)
     );
+    let cp_suffix = match &recorded_cp {
+        Some(cp) => format!(" [checkpoint '{}' {}]", cp.name, cp_action),
+        None => String::new(),
+    };
     let audit = OntologyAuditEvent {
         id: ev_id.clone(),
         kind: "promote".to_string(),
@@ -513,12 +627,13 @@ pub async fn publish_onelake_v1(
         at: now,
         promotion_source: Some("router_publish".to_string()),
         summary: format!(
-            "Published shared Virtual Ontology {} ({} models, {} concepts, {} metrics, {} links)",
+            "Published shared Virtual Ontology {} ({} models, {} concepts, {} metrics, {} links){}",
             ont.version,
             ont.models.len(),
             ont.concepts.len(),
             ont.metrics.len(),
-            ont.links.len()
+            ont.links.len(),
+            cp_suffix
         ),
     };
     let ev_url = format!("{base}/events/{}.json", encode_component(&ev_id));
@@ -532,7 +647,7 @@ pub async fn publish_onelake_v1(
     )
     .await;
 
-    Ok(json!({
+    let mut receipt = json!({
         "ok": true,
         "base_url": base,
         "pointer_url": ptr_url,
@@ -547,11 +662,50 @@ pub async fn publish_onelake_v1(
         "metrics": ont.metrics.len(),
         "links": ont.links.len(),
         "gaps": gaps.map(|g| g.gaps.len()).unwrap_or(0),
+        "checkpoints_count": checkpoints.len(),
+    });
+    if let Some(cp) = recorded_cp {
+        receipt["checkpoint"] = serde_json::to_value(cp)?;
+    }
+    Ok(receipt)
+}
+
+/// List all named OneLake version checkpoints recorded in `<base_url>/current.json`.
+pub async fn list_onelake_checkpoints(
+    http: &Client,
+    auth: &AuthProvider,
+    base_url: &str,
+) -> Result<Value> {
+    let base = base_url.trim_end_matches('/');
+    let tok = auth
+        .token(STORAGE_RESOURCE)
+        .await
+        .context("Failed to acquire Azure Storage token (https://storage.azure.com/.default) for OneLake checkpoints")?;
+    let ptr_url = format!("{base}/current.json");
+    let resp = onelake_send_with_retry(|| http.get(&ptr_url).bearer_auth(&tok)).await?;
+    if resp.status().as_u16() == 404 {
+        bail!("No current.json pointer found at '{base}'.");
+    }
+    if !resp.status().is_success() {
+        bail!(
+            "OneLake read current.json failed with HTTP {}",
+            resp.status()
+        );
+    }
+    let ptr: OntologyPointer = resp.json().await?;
+    Ok(json!({
+        "ok": true,
+        "base_url": base,
+        "current_version": ptr.current_version,
+        "previous_version": ptr.previous_version,
+        "checkpoint_count": ptr.checkpoints.len(),
+        "checkpoints": ptr.checkpoints,
     }))
 }
 
 /// Atomically roll back `current.json` in a shared OneLake `Files/ontology/v1/` store to
-/// `to_version` (or `pointer.previous_version` when omitted), verifying the target immutable
+/// `to_version` (accepting either an immutable snapshot version ID OR a named checkpoint, or
+/// falling back to `pointer.previous_version` when omitted), verifying the target immutable
 /// snapshot exists and is metadata-only before flipping `current.json` with `If-Match` concurrency.
 pub async fn rollback_onelake_v1(
     http: &Client,
@@ -584,15 +738,33 @@ pub async fn rollback_onelake_v1(
         .map(ToString::to_string);
     let cur_ptr: OntologyPointer = cur_resp.json().await?;
 
+    let mut restored_from_checkpoint: Option<String> = None;
     let target_ver = match to_version.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(v) => v.to_string(),
+        Some(v) => {
+            if let Some(cp) = cur_ptr
+                .checkpoints
+                .iter()
+                .find(|c| c.name == v)
+                .or_else(|| {
+                    cur_ptr
+                        .checkpoints
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(v))
+                })
+            {
+                restored_from_checkpoint = Some(cp.name.clone());
+                cp.version.clone()
+            } else {
+                v.to_string()
+            }
+        }
         None => cur_ptr
             .previous_version
             .clone()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| {
                 anyhow!(
-                    "Cannot roll back '{}': current.json has no previousVersion (pass --to-version to pick a snapshot).",
+                    "Cannot roll back '{}': current.json has no previousVersion (pass --to-version to pick a snapshot or named checkpoint).",
                     cur_ptr.current_version
                 )
             })?,
@@ -622,6 +794,7 @@ pub async fn rollback_onelake_v1(
         previous_version: Some(cur_ptr.current_version.clone()),
         updated_at: now.clone(),
         promotion_source: Some("router_rollback".to_string()),
+        checkpoints: cur_ptr.checkpoints.clone(),
     };
     let expected = cur_etag.as_deref().map(Some);
     let new_etag = put_onelake_adls_json(
@@ -639,6 +812,10 @@ pub async fn rollback_onelake_v1(
         chrono::Utc::now().timestamp_millis(),
         WRITE_NONCE.fetch_add(1, Ordering::Relaxed)
     );
+    let cp_detail = match &restored_from_checkpoint {
+        Some(cp) => format!(" via checkpoint '{cp}'"),
+        None => String::new(),
+    };
     let audit = OntologyAuditEvent {
         id: ev_id.clone(),
         kind: "rollback".to_string(),
@@ -648,8 +825,8 @@ pub async fn rollback_onelake_v1(
         at: now,
         promotion_source: Some("router_rollback".to_string()),
         summary: format!(
-            "Rolled back shared Virtual Ontology from {} to {}",
-            cur_ptr.current_version, target_ver
+            "Rolled back shared Virtual Ontology from {} to {}{}",
+            cur_ptr.current_version, target_ver, cp_detail
         ),
     };
     let ev_url = format!("{base}/events/{}.json", encode_component(&ev_id));
@@ -671,6 +848,8 @@ pub async fn rollback_onelake_v1(
         "event_url": ev_url,
         "rolled_back_from": cur_ptr.current_version,
         "current_version": target_ver,
+        "restored_from_checkpoint": restored_from_checkpoint,
+        "checkpoints_count": new_ptr.checkpoints.len(),
         "etag": new_etag,
     });
     Ok((restored, receipt))
@@ -727,6 +906,32 @@ pub async fn publish_validated_ontology_file_with_options(
     actor: &str,
     force_locked: bool,
 ) -> Result<Value> {
+    publish_validated_ontology_file_with_checkpoint(
+        http,
+        auth,
+        local_path,
+        target,
+        actor,
+        force_locked,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_validated_ontology_file_with_checkpoint(
+    http: &Client,
+    auth: &AuthProvider,
+    local_path: &std::path::Path,
+    target: &str,
+    actor: &str,
+    force_locked: bool,
+    checkpoint_name: Option<&str>,
+    checkpoint_note: Option<&str>,
+    creator: Option<&str>,
+) -> Result<Value> {
     let src = OntologySource::parse(target)?;
     let base_url = match src {
         OntologySource::OneLakeBase { base_url } => base_url,
@@ -772,7 +977,18 @@ pub async fn publish_validated_ontology_file_with_options(
         _ => None,
     };
 
-    let mut receipt = publish_onelake_v1(http, auth, &base_url, &ont, None, actor).await?;
+    let mut receipt = publish_onelake_v1_with_checkpoint(
+        http,
+        auth,
+        &base_url,
+        &ont,
+        None,
+        actor,
+        checkpoint_name,
+        checkpoint_note,
+        creator,
+    )
+    .await?;
     if let Some(plan) = plan_opt {
         receipt["plan_risk_score"] = plan["risk_score"].clone();
         receipt["plan_risk_level"] = plan["risk_level"].clone();

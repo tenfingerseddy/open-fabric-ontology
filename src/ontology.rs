@@ -5236,3 +5236,3100 @@ pub fn impact_graph(
     let graph = OntologyGraph::build(ont);
     graph.impact_graph(ont, start_id_or_name, max_hops)
 }
+
+// ============================================================================
+// W3C RDF / Turtle (.ttl) & OWL RDF/XML (.owl) Export + Import (v1.8.0)
+// Pure Rust stdlib implementation (zero external RDF/XML crate dependencies).
+// ============================================================================
+
+const RDF_NS: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+const RDFS_NS: &str = "http://www.w3.org/2000/01/rdf-schema#";
+const OWL_NS: &str = "http://www.w3.org/2002/07/owl#";
+const XSD_NS: &str = "http://www.w3.org/2001/XMLSchema#";
+const SKOS_NS: &str = "http://www.w3.org/2004/02/skos/core#";
+const OFO_NS: &str = "https://open-fabric-ontology.org/ns#";
+const SWRL_NS: &str = "http://www.w3.org/2003/11/swrl#";
+
+const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+const RDFS_CLASS: &str = "http://www.w3.org/2000/01/rdf-schema#Class";
+const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
+const RDFS_LABEL: &str = "http://www.w3.org/2000/01/rdf-schema#label";
+const RDFS_COMMENT: &str = "http://www.w3.org/2000/01/rdf-schema#comment";
+const RDFS_DOMAIN: &str = "http://www.w3.org/2000/01/rdf-schema#domain";
+const RDFS_RANGE: &str = "http://www.w3.org/2000/01/rdf-schema#range";
+const OWL_ONTOLOGY: &str = "http://www.w3.org/2002/07/owl#Ontology";
+const OWL_VERSION_INFO: &str = "http://www.w3.org/2002/07/owl#versionInfo";
+const OWL_CLASS: &str = "http://www.w3.org/2002/07/owl#Class";
+const OWL_THING: &str = "http://www.w3.org/2002/07/owl#Thing";
+const OWL_DATATYPE_PROP: &str = "http://www.w3.org/2002/07/owl#DatatypeProperty";
+const OWL_OBJECT_PROP: &str = "http://www.w3.org/2002/07/owl#ObjectProperty";
+const OWL_INVERSE_OF: &str = "http://www.w3.org/2002/07/owl#inverseOf";
+const SKOS_ALT_LABEL: &str = "http://www.w3.org/2004/02/skos/core#altLabel";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportCounts {
+    pub namespaces: usize,
+    pub shared_properties: usize,
+    pub concepts: usize,
+    pub properties: usize,
+    pub links: usize,
+    pub metrics: usize,
+    pub rules: usize,
+    pub unsupported_axioms: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportReport {
+    pub format: String,
+    pub preserved: Vec<String>,
+    pub adjusted: Vec<String>,
+    pub unsupported: Vec<String>,
+    pub counts: ImportCounts,
+}
+
+fn rdf_local_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        "item".to_string()
+    } else if !trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[0] != b'_' {
+        format!("n_{trimmed}")
+    } else {
+        trimmed
+    }
+}
+
+fn rdf_xsd_local(data_type: &str) -> &'static str {
+    match data_type.trim().to_lowercase().as_str() {
+        "int64" | "int32" | "int" | "integer" | "long" | "short" => "integer",
+        "double" | "decimal" | "float" | "currency" | "number" => "decimal",
+        "datetime" | "date" | "timestamp" => "dateTime",
+        "boolean" | "bool" => "boolean",
+        _ => "string",
+    }
+}
+
+fn rdf_data_type_from_xsd(iri: &str) -> (String, Option<String>) {
+    let local = iri_local_name(iri);
+    match local.to_lowercase().as_str() {
+        "string" | "normalizedstring" | "token" | "anyuri" | "literal" | "language" => {
+            ("String".to_string(), None)
+        }
+        "integer" | "int" | "long" | "short" | "byte" | "nonnegativeinteger"
+        | "positiveinteger" | "unsignedint" | "unsignedlong" => ("Int64".to_string(), None),
+        "decimal" => ("Decimal".to_string(), None),
+        "double" | "float" => ("Double".to_string(), None),
+        "datetime" | "date" | "datetimestamp" => ("DateTime".to_string(), None),
+        "boolean" => ("Boolean".to_string(), None),
+        _ => ("String".to_string(), Some(local)),
+    }
+}
+
+fn turtle_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn xml_unescape(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(rel_end) = s[i..].find(';') {
+                let ent = &s[i + 1..i + rel_end];
+                let decoded = match ent {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                        u32::from_str_radix(&ent[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                    }
+                    _ if ent.starts_with('#') => ent[1..]
+                        .parse::<u32>()
+                        .ok()
+                        .and_then(char::from_u32),
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i += rel_end + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn iri_local_name(iri: &str) -> String {
+    let trimmed = iri.trim();
+    let split_pos = trimmed
+        .rfind('#')
+        .or_else(|| trimmed.rfind('/'))
+        .or_else(|| trimmed.rfind(':'));
+    match split_pos {
+        Some(pos) if pos + 1 < trimmed.len() => trimmed[pos + 1..].to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+fn build_export_ns_prefixes(ont: &VirtualOntology) -> Vec<(String, String, String)> {
+    // Returns Vec<(ns.id, prefix, ns_iri)>
+    let mut reserved: HashSet<String> = [
+        "rdf", "rdfs", "owl", "xsd", "skos", "ofo", "xml", "xmlns", "swrl",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    let mut out = Vec::with_capacity(ont.namespaces.len());
+    for ns in &ont.namespaces {
+        let raw_base = ns.id.strip_prefix("ns.").unwrap_or(&ns.id);
+        let mut pfx = slug(raw_base);
+        if pfx.is_empty()
+            || !pfx.as_bytes()[0].is_ascii_alphabetic()
+            || reserved.contains(&pfx)
+        {
+            pfx = format!("ns_{pfx}");
+        }
+        let mut candidate = pfx.clone();
+        let mut seq = 2usize;
+        while !reserved.insert(candidate.clone()) {
+            candidate = format!("{pfx}_{seq}");
+            seq += 1;
+        }
+        let iri = format!("https://open-fabric-ontology.org/ns/{candidate}#");
+        out.push((ns.id.clone(), candidate, iri));
+    }
+    out
+}
+
+fn resolve_export_ref(
+    id: &str,
+    ns_opt: Option<&str>,
+    ns_lookup: &HashMap<&str, (&str, &str)>,
+) -> (String, String) {
+    let local = rdf_local_name(id);
+    if let Some(ns_id) = ns_opt {
+        if let Some(&(pfx, uri)) = ns_lookup.get(ns_id) {
+            return (format!("{pfx}:{local}"), format!("{uri}{local}"));
+        }
+    }
+    (format!("ofo:{local}"), format!("{OFO_NS}{local}"))
+}
+
+/// Stateless one-way export to standard W3C RDF / Turtle (`.ttl`) with declared ontology namespaces,
+/// `owl:Class` + `rdfs:subClassOf` inheritance, `owl:DatatypeProperty` shared & concept properties,
+/// `owl:ObjectProperty` semantic relationships (`owl:inverseOf`), `ofo:Metric`, and `ofo:BusinessRule`.
+pub fn export_turtle(ont: &VirtualOntology) -> String {
+    let mut t = String::with_capacity(4096);
+    let ns_entries = build_export_ns_prefixes(ont);
+    let ns_lookup: HashMap<&str, (&str, &str)> = ns_entries
+        .iter()
+        .map(|(id, pfx, iri)| (id.as_str(), (pfx.as_str(), iri.as_str())))
+        .collect();
+
+    t.push_str(&format!("@prefix rdf: <{RDF_NS}> .\n"));
+    t.push_str(&format!("@prefix rdfs: <{RDFS_NS}> .\n"));
+    t.push_str(&format!("@prefix owl: <{OWL_NS}> .\n"));
+    t.push_str(&format!("@prefix xsd: <{XSD_NS}> .\n"));
+    t.push_str(&format!("@prefix skos: <{SKOS_NS}> .\n"));
+    t.push_str(&format!("@prefix ofo: <{OFO_NS}> .\n"));
+    for (_, pfx, iri) in &ns_entries {
+        t.push_str(&format!("@prefix {pfx}: <{iri}> .\n"));
+    }
+    t.push('\n');
+
+    // owl:Ontology header
+    t.push_str("<https://open-fabric-ontology.org/ontology> a owl:Ontology ;\n");
+    t.push_str(&format!("    owl:versionInfo {} ;\n", turtle_str(&ont.version)));
+    t.push_str(&format!(
+        "    ofo:schemaVersion {} ;\n",
+        turtle_str(&ont.schema_version)
+    ));
+    if let Some(sha) = &ont.sha256 {
+        t.push_str(&format!("    ofo:sha256 {} ;\n", turtle_str(sha)));
+    }
+    t.push_str(&format!(
+        "    ofo:generatedAt {} .\n\n",
+        turtle_str(&ont.generated_at)
+    ));
+
+    // Namespaces metadata
+    for ns in &ont.namespaces {
+        let local = rdf_local_name(&ns.id);
+        let mut stmts = vec![
+            format!("ofo:id {}", turtle_str(&ns.id)),
+            format!("rdfs:label {}", turtle_str(&ns.name)),
+            format!("ofo:state {}", turtle_str(&ns.state)),
+        ];
+        if !ns.description.is_empty() {
+            stmts.push(format!("rdfs:comment {}", turtle_str(&ns.description)));
+        }
+        if let Some(team) = &ns.owner_team {
+            stmts.push(format!("ofo:ownerTeam {}", turtle_str(team)));
+        }
+        if let Some(&(pfx, _)) = ns_lookup.get(ns.id.as_str()) {
+            stmts.push(format!("ofo:prefix {}", turtle_str(pfx)));
+        }
+        t.push_str(&format!("ofo:{local} a ofo:Namespace ;\n"));
+        write_ttl_stmts(&mut t, &stmts);
+    }
+
+    // Semantic Models metadata (preserves model refs on round-trip)
+    for m in &ont.models {
+        let (curie, _) = resolve_export_ref(&format!("model.{}", m.model_id), m.namespace.as_deref(), &ns_lookup);
+        let mut stmts = vec![
+            format!("ofo:modelId {}", turtle_str(&m.model_id)),
+            format!("ofo:workspaceId {}", turtle_str(&m.workspace_id)),
+            format!("ofo:workspaceName {}", turtle_str(&m.workspace_name)),
+            format!("rdfs:label {}", turtle_str(&m.name)),
+            format!("ofo:status {}", turtle_str(&m.status)),
+            format!("ofo:schemaHash {}", turtle_str(&m.schema_hash)),
+            format!("ofo:refreshGen {}", turtle_str(&m.refresh_gen)),
+        ];
+        if !m.domain.is_empty() {
+            stmts.push(format!("ofo:domain {}", turtle_str(&m.domain)));
+        }
+        if let Some(ns) = &m.namespace {
+            stmts.push(format!("ofo:namespace {}", turtle_str(ns)));
+        }
+        t.push_str(&format!("{curie} a ofo:SemanticModel ;\n"));
+        write_ttl_stmts(&mut t, &stmts);
+    }
+
+    // Precompute concept CURIE map for inheritance, domains, and ranges
+    let concept_curies: HashMap<&str, String> = ont
+        .concepts
+        .iter()
+        .map(|c| {
+            let (curie, _) = resolve_export_ref(&c.id, c.namespace.as_deref(), &ns_lookup);
+            (c.id.as_str(), curie)
+        })
+        .collect();
+    let sp_curies: HashMap<&str, String> = ont
+        .shared_properties
+        .iter()
+        .map(|sp| {
+            let local = rdf_local_name(&sp.id);
+            (sp.id.as_str(), format!("ofo:{local}"))
+        })
+        .collect();
+
+    // Shared properties (owl:DatatypeProperty)
+    for sp in &ont.shared_properties {
+        let curie = &sp_curies[sp.id.as_str()];
+        let xsd = rdf_xsd_local(&sp.data_type);
+        let mut stmts = vec![
+            format!("ofo:id {}", turtle_str(&sp.id)),
+            format!("rdfs:label {}", turtle_str(&sp.name)),
+            format!("rdfs:range xsd:{xsd}"),
+            format!("ofo:dataType {}", turtle_str(&sp.data_type)),
+            format!("ofo:state {}", turtle_str(&sp.state)),
+        ];
+        if !sp.description.is_empty() {
+            stmts.push(format!("rdfs:comment {}", turtle_str(&sp.description)));
+        }
+        for syn in &sp.synonyms {
+            stmts.push(format!("skos:altLabel {}", turtle_str(syn)));
+        }
+        if let Some(unit) = &sp.unit {
+            stmts.push(format!("ofo:unit {}", turtle_str(unit)));
+        }
+        t.push_str(&format!("{curie} a owl:DatatypeProperty, ofo:SharedProperty ;\n"));
+        write_ttl_stmts(&mut t, &stmts);
+    }
+
+    // Concepts (owl:Class) + concept-level properties (owl:DatatypeProperty)
+    for c in &ont.concepts {
+        let curie = &concept_curies[c.id.as_str()];
+        let mut stmts = vec![
+            format!("ofo:id {}", turtle_str(&c.id)),
+            format!("rdfs:label {}", turtle_str(&c.name)),
+            format!("ofo:state {}", turtle_str(&c.state)),
+        ];
+        if !c.description.is_empty() {
+            stmts.push(format!("rdfs:comment {}", turtle_str(&c.description)));
+        }
+        for syn in &c.synonyms {
+            stmts.push(format!("skos:altLabel {}", turtle_str(syn)));
+        }
+        if let Some(parent_id) = &c.extends {
+            if let Some(parent_curie) = concept_curies.get(parent_id.as_str()) {
+                stmts.push(format!("rdfs:subClassOf {parent_curie}"));
+            }
+        }
+        if c.keyless {
+            stmts.push("ofo:keyless true".to_string());
+        }
+        if !c.key_type.is_empty() {
+            stmts.push(format!("ofo:keyType {}", turtle_str(&c.key_type)));
+        }
+        if let Some(ns) = &c.namespace {
+            stmts.push(format!("ofo:namespace {}", turtle_str(ns)));
+        }
+        for sp_ref in &c.shared_property_refs {
+            if let Some(sp_c) = sp_curies.get(sp_ref.as_str()) {
+                stmts.push(format!("ofo:sharedProperty {sp_c}"));
+            }
+        }
+        t.push_str(&format!("{curie} a owl:Class ;\n"));
+        write_ttl_stmts(&mut t, &stmts);
+
+        for (pi, p) in c.properties.iter().enumerate() {
+            let prop_local = rdf_local_name(&format!("prop_{}_{}_{}", c.id, p.name, pi));
+            let xsd = rdf_xsd_local(&p.data_type);
+            let mut p_stmts = vec![
+                format!("rdfs:label {}", turtle_str(&p.name)),
+                format!("rdfs:domain {curie}"),
+                format!("rdfs:range xsd:{xsd}"),
+                format!("ofo:dataType {}", turtle_str(&p.data_type)),
+            ];
+            if !p.description.is_empty() {
+                p_stmts.push(format!("rdfs:comment {}", turtle_str(&p.description)));
+            }
+            for syn in &p.synonyms {
+                p_stmts.push(format!("skos:altLabel {}", turtle_str(syn)));
+            }
+            if let Some(sp_id) = &p.shared_property_id {
+                if let Some(sp_c) = sp_curies.get(sp_id.as_str()) {
+                    p_stmts.push(format!("ofo:sharedProperty {sp_c}"));
+                }
+            }
+            t.push_str(&format!(
+                "ofo:{prop_local} a owl:DatatypeProperty, ofo:ConceptProperty ;\n"
+            ));
+            write_ttl_stmts(&mut t, &p_stmts);
+        }
+    }
+
+    // Links (owl:ObjectProperty)
+    for l in &ont.links {
+        let (curie, _) = resolve_export_ref(&l.id, l.namespace.as_deref(), &ns_lookup);
+        let label = l.predicate.as_deref().unwrap_or(&l.id);
+        let mut stmts = vec![
+            format!("ofo:id {}", turtle_str(&l.id)),
+            format!("ofo:conceptId {}", turtle_str(&l.concept_id)),
+            format!("rdfs:label {}", turtle_str(label)),
+        ];
+        if !l.description.is_empty() {
+            stmts.push(format!("rdfs:comment {}", turtle_str(&l.description)));
+        }
+        let dom_id = l.from_concept_id.as_deref().unwrap_or(&l.concept_id);
+        if let Some(dom_c) = concept_curies.get(dom_id) {
+            stmts.push(format!("rdfs:domain {dom_c}"));
+        }
+        if let Some(rng_id) = l.to_concept_id.as_deref() {
+            if let Some(rng_c) = concept_curies.get(rng_id) {
+                stmts.push(format!("rdfs:range {rng_c}"));
+            }
+        }
+        if let Some(pred) = &l.predicate {
+            stmts.push(format!("ofo:predicate {}", turtle_str(pred)));
+        }
+        if let Some(inv) = &l.inverse_predicate {
+            let inv_local = rdf_local_name(&format!("inv_{}_{}", l.id, inv));
+            stmts.push(format!("owl:inverseOf ofo:{inv_local}"));
+            stmts.push(format!("ofo:inversePredicate {}", turtle_str(inv)));
+        }
+        if let Some(ns) = &l.namespace {
+            stmts.push(format!("ofo:namespace {}", turtle_str(ns)));
+        }
+        if let Some(sc) = &l.scope {
+            stmts.push(format!("ofo:scope {}", turtle_str(sc)));
+        }
+        if l.join_table_free {
+            stmts.push("ofo:joinTableFree true".to_string());
+        }
+        stmts.push(format!("ofo:cardinality {}", turtle_str(&l.cardinality)));
+        stmts.push(format!("ofo:joinSafety {}", turtle_str(&l.join_safety)));
+        stmts.push(format!("ofo:fromModel {}", turtle_str(&l.from.model_id)));
+        stmts.push(format!("ofo:fromTable {}", turtle_str(&l.from.table)));
+        stmts.push(format!("ofo:fromColumn {}", turtle_str(&l.from.column)));
+        stmts.push(format!("ofo:toModel {}", turtle_str(&l.to.model_id)));
+        stmts.push(format!("ofo:toTable {}", turtle_str(&l.to.table)));
+        stmts.push(format!("ofo:toColumn {}", turtle_str(&l.to.column)));
+        stmts.push(format!("ofo:state {}", turtle_str(&l.state)));
+        t.push_str(&format!("{curie} a owl:ObjectProperty ;\n"));
+        write_ttl_stmts(&mut t, &stmts);
+    }
+
+    // Metrics (ofo:Metric)
+    for m in &ont.metrics {
+        let (curie, _) = resolve_export_ref(&m.id, m.namespace.as_deref(), &ns_lookup);
+        let mut stmts = vec![
+            format!("ofo:id {}", turtle_str(&m.id)),
+            format!("rdfs:label {}", turtle_str(&m.name)),
+            format!("ofo:additivity {}", turtle_str(&m.safety.additivity)),
+            format!("ofo:state {}", turtle_str(&m.state)),
+        ];
+        if !m.description.is_empty() {
+            stmts.push(format!("rdfs:comment {}", turtle_str(&m.description)));
+        }
+        for syn in &m.synonyms {
+            stmts.push(format!("skos:altLabel {}", turtle_str(syn)));
+        }
+        if let Some(ns) = &m.namespace {
+            stmts.push(format!("ofo:namespace {}", turtle_str(ns)));
+        }
+        if let Some(unit) = &m.unit {
+            stmts.push(format!("ofo:unit {}", turtle_str(unit)));
+        }
+        if let Some(pol) = &m.polarity {
+            stmts.push(format!("ofo:polarity {}", turtle_str(pol)));
+        }
+        if let Some(owner) = &m.owner_model_id {
+            stmts.push(format!("ofo:ownerModel {}", turtle_str(owner)));
+        }
+        t.push_str(&format!("{curie} a ofo:Metric ;\n"));
+        write_ttl_stmts(&mut t, &stmts);
+    }
+
+    // Business Rules (ofo:BusinessRule)
+    for r in &ont.rules {
+        let (curie, _) = resolve_export_ref(&r.id, r.namespace.as_deref(), &ns_lookup);
+        let mut stmts = vec![
+            format!("ofo:id {}", turtle_str(&r.id)),
+            format!("rdfs:label {}", turtle_str(&r.name)),
+            format!("ofo:statement {}", turtle_str(&r.statement)),
+            format!("ofo:scope {}", turtle_str(&r.scope)),
+            format!("ofo:severity {}", turtle_str(&r.severity)),
+            format!("ofo:state {}", turtle_str(&r.state)),
+        ];
+        if let Some(ns) = &r.namespace {
+            stmts.push(format!("ofo:namespace {}", turtle_str(ns)));
+        }
+        for target in &r.targets {
+            stmts.push(format!("ofo:target {}", turtle_str(target)));
+        }
+        for tag in &r.tags {
+            stmts.push(format!("ofo:tag {}", turtle_str(tag)));
+        }
+        t.push_str(&format!("{curie} a ofo:BusinessRule ;\n"));
+        write_ttl_stmts(&mut t, &stmts);
+    }
+
+    t
+}
+
+fn write_ttl_stmts(out: &mut String, stmts: &[String]) {
+    for (idx, s) in stmts.iter().enumerate() {
+        let sep = if idx + 1 == stmts.len() { " ." } else { " ;" };
+        out.push_str(&format!("    {s}{sep}\n"));
+    }
+    out.push('\n');
+}
+
+/// Stateless one-way export to well-formed W3C RDF/XML OWL (`.owl`) with full XML escaping,
+/// covering namespaces, semantic models, `owl:Class` + `rdfs:subClassOf`, `owl:DatatypeProperty`,
+/// `owl:ObjectProperty` (`owl:inverseOf`), `ofo:Metric`, and `ofo:BusinessRule`.
+pub fn export_owl_xml(ont: &VirtualOntology) -> String {
+    let mut x = String::with_capacity(4096);
+    let ns_entries = build_export_ns_prefixes(ont);
+    let ns_lookup: HashMap<&str, (&str, &str)> = ns_entries
+        .iter()
+        .map(|(id, pfx, iri)| (id.as_str(), (pfx.as_str(), iri.as_str())))
+        .collect();
+
+    x.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    x.push_str("<rdf:RDF\n");
+    x.push_str(&format!("    xmlns:rdf=\"{RDF_NS}\"\n"));
+    x.push_str(&format!("    xmlns:rdfs=\"{RDFS_NS}\"\n"));
+    x.push_str(&format!("    xmlns:owl=\"{OWL_NS}\"\n"));
+    x.push_str(&format!("    xmlns:xsd=\"{XSD_NS}\"\n"));
+    x.push_str(&format!("    xmlns:skos=\"{SKOS_NS}\"\n"));
+    x.push_str(&format!("    xmlns:ofo=\"{OFO_NS}\""));
+    for (_, pfx, iri) in &ns_entries {
+        x.push_str(&format!("\n    xmlns:{pfx}=\"{}\"", xml_escape(iri)));
+    }
+    x.push_str(">\n");
+
+    // owl:Ontology header
+    x.push_str("  <owl:Ontology rdf:about=\"https://open-fabric-ontology.org/ontology\">\n");
+    x.push_str(&format!(
+        "    <owl:versionInfo>{}</owl:versionInfo>\n",
+        xml_escape(&ont.version)
+    ));
+    x.push_str(&format!(
+        "    <ofo:schemaVersion>{}</ofo:schemaVersion>\n",
+        xml_escape(&ont.schema_version)
+    ));
+    x.push_str(&format!(
+        "    <ofo:generatedAt>{}</ofo:generatedAt>\n",
+        xml_escape(&ont.generated_at)
+    ));
+    if let Some(sha) = &ont.sha256 {
+        x.push_str(&format!("    <ofo:sha256>{}</ofo:sha256>\n", xml_escape(sha)));
+    }
+    x.push_str("  </owl:Ontology>\n");
+
+    // Namespaces
+    for ns in &ont.namespaces {
+        let iri = format!("{OFO_NS}{}", rdf_local_name(&ns.id));
+        x.push_str(&format!("  <ofo:Namespace rdf:about=\"{}\">\n", xml_escape(&iri)));
+        x.push_str(&format!("    <ofo:id>{}</ofo:id>\n", xml_escape(&ns.id)));
+        x.push_str(&format!("    <rdfs:label>{}</rdfs:label>\n", xml_escape(&ns.name)));
+        x.push_str(&format!("    <ofo:state>{}</ofo:state>\n", xml_escape(&ns.state)));
+        if !ns.description.is_empty() {
+            x.push_str(&format!(
+                "    <rdfs:comment>{}</rdfs:comment>\n",
+                xml_escape(&ns.description)
+            ));
+        }
+        if let Some(team) = &ns.owner_team {
+            x.push_str(&format!("    <ofo:ownerTeam>{}</ofo:ownerTeam>\n", xml_escape(team)));
+        }
+        if let Some(&(pfx, _)) = ns_lookup.get(ns.id.as_str()) {
+            x.push_str(&format!("    <ofo:prefix>{}</ofo:prefix>\n", xml_escape(pfx)));
+        }
+        x.push_str("  </ofo:Namespace>\n");
+    }
+
+    // Semantic Models
+    for m in &ont.models {
+        let (_, iri) = resolve_export_ref(&format!("model.{}", m.model_id), m.namespace.as_deref(), &ns_lookup);
+        x.push_str(&format!(
+            "  <ofo:SemanticModel rdf:about=\"{}\">\n",
+            xml_escape(&iri)
+        ));
+        x.push_str(&format!("    <ofo:modelId>{}</ofo:modelId>\n", xml_escape(&m.model_id)));
+        x.push_str(&format!(
+            "    <ofo:workspaceId>{}</ofo:workspaceId>\n",
+            xml_escape(&m.workspace_id)
+        ));
+        x.push_str(&format!(
+            "    <ofo:workspaceName>{}</ofo:workspaceName>\n",
+            xml_escape(&m.workspace_name)
+        ));
+        x.push_str(&format!("    <rdfs:label>{}</rdfs:label>\n", xml_escape(&m.name)));
+        x.push_str(&format!("    <ofo:status>{}</ofo:status>\n", xml_escape(&m.status)));
+        x.push_str(&format!(
+            "    <ofo:schemaHash>{}</ofo:schemaHash>\n",
+            xml_escape(&m.schema_hash)
+        ));
+        x.push_str(&format!(
+            "    <ofo:refreshGen>{}</ofo:refreshGen>\n",
+            xml_escape(&m.refresh_gen)
+        ));
+        if !m.domain.is_empty() {
+            x.push_str(&format!("    <ofo:domain>{}</ofo:domain>\n", xml_escape(&m.domain)));
+        }
+        if let Some(ns) = &m.namespace {
+            x.push_str(&format!("    <ofo:namespace>{}</ofo:namespace>\n", xml_escape(ns)));
+        }
+        x.push_str("  </ofo:SemanticModel>\n");
+    }
+
+    let concept_iris: HashMap<&str, String> = ont
+        .concepts
+        .iter()
+        .map(|c| {
+            let (_, iri) = resolve_export_ref(&c.id, c.namespace.as_deref(), &ns_lookup);
+            (c.id.as_str(), iri)
+        })
+        .collect();
+    let sp_iris: HashMap<&str, String> = ont
+        .shared_properties
+        .iter()
+        .map(|sp| (sp.id.as_str(), format!("{OFO_NS}{}", rdf_local_name(&sp.id))))
+        .collect();
+
+    // Shared properties
+    for sp in &ont.shared_properties {
+        let iri = &sp_iris[sp.id.as_str()];
+        let xsd_iri = format!("{XSD_NS}{}", rdf_xsd_local(&sp.data_type));
+        x.push_str(&format!(
+            "  <owl:DatatypeProperty rdf:about=\"{}\">\n",
+            xml_escape(iri)
+        ));
+        x.push_str(&format!(
+            "    <rdf:type rdf:resource=\"{OFO_NS}SharedProperty\"/>\n"
+        ));
+        x.push_str(&format!("    <ofo:id>{}</ofo:id>\n", xml_escape(&sp.id)));
+        x.push_str(&format!("    <rdfs:label>{}</rdfs:label>\n", xml_escape(&sp.name)));
+        x.push_str(&format!("    <rdfs:range rdf:resource=\"{xsd_iri}\"/>\n"));
+        x.push_str(&format!(
+            "    <ofo:dataType>{}</ofo:dataType>\n",
+            xml_escape(&sp.data_type)
+        ));
+        x.push_str(&format!("    <ofo:state>{}</ofo:state>\n", xml_escape(&sp.state)));
+        if !sp.description.is_empty() {
+            x.push_str(&format!(
+                "    <rdfs:comment>{}</rdfs:comment>\n",
+                xml_escape(&sp.description)
+            ));
+        }
+        for syn in &sp.synonyms {
+            x.push_str(&format!(
+                "    <skos:altLabel>{}</skos:altLabel>\n",
+                xml_escape(syn)
+            ));
+        }
+        if let Some(unit) = &sp.unit {
+            x.push_str(&format!("    <ofo:unit>{}</ofo:unit>\n", xml_escape(unit)));
+        }
+        x.push_str("  </owl:DatatypeProperty>\n");
+    }
+
+    // Concepts + Concept properties
+    for c in &ont.concepts {
+        let iri = &concept_iris[c.id.as_str()];
+        x.push_str(&format!("  <owl:Class rdf:about=\"{}\">\n", xml_escape(iri)));
+        x.push_str(&format!("    <ofo:id>{}</ofo:id>\n", xml_escape(&c.id)));
+        x.push_str(&format!("    <rdfs:label>{}</rdfs:label>\n", xml_escape(&c.name)));
+        x.push_str(&format!("    <ofo:state>{}</ofo:state>\n", xml_escape(&c.state)));
+        if !c.description.is_empty() {
+            x.push_str(&format!(
+                "    <rdfs:comment>{}</rdfs:comment>\n",
+                xml_escape(&c.description)
+            ));
+        }
+        for syn in &c.synonyms {
+            x.push_str(&format!(
+                "    <skos:altLabel>{}</skos:altLabel>\n",
+                xml_escape(syn)
+            ));
+        }
+        if let Some(parent_id) = &c.extends {
+            if let Some(parent_iri) = concept_iris.get(parent_id.as_str()) {
+                x.push_str(&format!(
+                    "    <rdfs:subClassOf rdf:resource=\"{}\"/>\n",
+                    xml_escape(parent_iri)
+                ));
+            }
+        }
+        if c.keyless {
+            x.push_str("    <ofo:keyless>true</ofo:keyless>\n");
+        }
+        if !c.key_type.is_empty() {
+            x.push_str(&format!(
+                "    <ofo:keyType>{}</ofo:keyType>\n",
+                xml_escape(&c.key_type)
+            ));
+        }
+        if let Some(ns) = &c.namespace {
+            x.push_str(&format!("    <ofo:namespace>{}</ofo:namespace>\n", xml_escape(ns)));
+        }
+        for sp_ref in &c.shared_property_refs {
+            if let Some(sp_iri) = sp_iris.get(sp_ref.as_str()) {
+                x.push_str(&format!(
+                    "    <ofo:sharedProperty rdf:resource=\"{}\"/>\n",
+                    xml_escape(sp_iri)
+                ));
+            }
+        }
+        x.push_str("  </owl:Class>\n");
+
+        for (pi, p) in c.properties.iter().enumerate() {
+            let p_iri = format!("{OFO_NS}{}", rdf_local_name(&format!("prop_{}_{}_{}", c.id, p.name, pi)));
+            let xsd_iri = format!("{XSD_NS}{}", rdf_xsd_local(&p.data_type));
+            x.push_str(&format!(
+                "  <owl:DatatypeProperty rdf:about=\"{}\">\n",
+                xml_escape(&p_iri)
+            ));
+            x.push_str(&format!(
+                "    <rdf:type rdf:resource=\"{OFO_NS}ConceptProperty\"/>\n"
+            ));
+            x.push_str(&format!("    <rdfs:label>{}</rdfs:label>\n", xml_escape(&p.name)));
+            x.push_str(&format!(
+                "    <rdfs:domain rdf:resource=\"{}\"/>\n",
+                xml_escape(iri)
+            ));
+            x.push_str(&format!("    <rdfs:range rdf:resource=\"{xsd_iri}\"/>\n"));
+            x.push_str(&format!(
+                "    <ofo:dataType>{}</ofo:dataType>\n",
+                xml_escape(&p.data_type)
+            ));
+            if !p.description.is_empty() {
+                x.push_str(&format!(
+                    "    <rdfs:comment>{}</rdfs:comment>\n",
+                    xml_escape(&p.description)
+                ));
+            }
+            for syn in &p.synonyms {
+                x.push_str(&format!(
+                    "    <skos:altLabel>{}</skos:altLabel>\n",
+                    xml_escape(syn)
+                ));
+            }
+            if let Some(sp_id) = &p.shared_property_id {
+                if let Some(sp_iri) = sp_iris.get(sp_id.as_str()) {
+                    x.push_str(&format!(
+                        "    <ofo:sharedProperty rdf:resource=\"{}\"/>\n",
+                        xml_escape(sp_iri)
+                    ));
+                }
+            }
+            x.push_str("  </owl:DatatypeProperty>\n");
+        }
+    }
+
+    // Links (owl:ObjectProperty)
+    for l in &ont.links {
+        let (_, iri) = resolve_export_ref(&l.id, l.namespace.as_deref(), &ns_lookup);
+        let label = l.predicate.as_deref().unwrap_or(&l.id);
+        x.push_str(&format!(
+            "  <owl:ObjectProperty rdf:about=\"{}\">\n",
+            xml_escape(&iri)
+        ));
+        x.push_str(&format!("    <ofo:id>{}</ofo:id>\n", xml_escape(&l.id)));
+        x.push_str(&format!(
+            "    <ofo:conceptId>{}</ofo:conceptId>\n",
+            xml_escape(&l.concept_id)
+        ));
+        x.push_str(&format!("    <rdfs:label>{}</rdfs:label>\n", xml_escape(label)));
+        if !l.description.is_empty() {
+            x.push_str(&format!(
+                "    <rdfs:comment>{}</rdfs:comment>\n",
+                xml_escape(&l.description)
+            ));
+        }
+        let dom_id = l.from_concept_id.as_deref().unwrap_or(&l.concept_id);
+        if let Some(dom_iri) = concept_iris.get(dom_id) {
+            x.push_str(&format!(
+                "    <rdfs:domain rdf:resource=\"{}\"/>\n",
+                xml_escape(dom_iri)
+            ));
+        }
+        if let Some(rng_id) = l.to_concept_id.as_deref() {
+            if let Some(rng_iri) = concept_iris.get(rng_id) {
+                x.push_str(&format!(
+                    "    <rdfs:range rdf:resource=\"{}\"/>\n",
+                    xml_escape(rng_iri)
+                ));
+            }
+        }
+        if let Some(pred) = &l.predicate {
+            x.push_str(&format!("    <ofo:predicate>{}</ofo:predicate>\n", xml_escape(pred)));
+        }
+        if let Some(inv) = &l.inverse_predicate {
+            let inv_iri = format!("{OFO_NS}{}", rdf_local_name(&format!("inv_{}_{}", l.id, inv)));
+            x.push_str(&format!(
+                "    <owl:inverseOf rdf:resource=\"{}\"/>\n",
+                xml_escape(&inv_iri)
+            ));
+            x.push_str(&format!(
+                "    <ofo:inversePredicate>{}</ofo:inversePredicate>\n",
+                xml_escape(inv)
+            ));
+        }
+        if let Some(ns) = &l.namespace {
+            x.push_str(&format!("    <ofo:namespace>{}</ofo:namespace>\n", xml_escape(ns)));
+        }
+        if let Some(sc) = &l.scope {
+            x.push_str(&format!("    <ofo:scope>{}</ofo:scope>\n", xml_escape(sc)));
+        }
+        if l.join_table_free {
+            x.push_str("    <ofo:joinTableFree>true</ofo:joinTableFree>\n");
+        }
+        x.push_str(&format!(
+            "    <ofo:cardinality>{}</ofo:cardinality>\n",
+            xml_escape(&l.cardinality)
+        ));
+        x.push_str(&format!(
+            "    <ofo:joinSafety>{}</ofo:joinSafety>\n",
+            xml_escape(&l.join_safety)
+        ));
+        x.push_str(&format!(
+            "    <ofo:fromModel>{}</ofo:fromModel>\n",
+            xml_escape(&l.from.model_id)
+        ));
+        x.push_str(&format!(
+            "    <ofo:fromTable>{}</ofo:fromTable>\n",
+            xml_escape(&l.from.table)
+        ));
+        x.push_str(&format!(
+            "    <ofo:fromColumn>{}</ofo:fromColumn>\n",
+            xml_escape(&l.from.column)
+        ));
+        x.push_str(&format!(
+            "    <ofo:toModel>{}</ofo:toModel>\n",
+            xml_escape(&l.to.model_id)
+        ));
+        x.push_str(&format!(
+            "    <ofo:toTable>{}</ofo:toTable>\n",
+            xml_escape(&l.to.table)
+        ));
+        x.push_str(&format!(
+            "    <ofo:toColumn>{}</ofo:toColumn>\n",
+            xml_escape(&l.to.column)
+        ));
+        x.push_str(&format!("    <ofo:state>{}</ofo:state>\n", xml_escape(&l.state)));
+        x.push_str("  </owl:ObjectProperty>\n");
+    }
+
+    // Metrics
+    for m in &ont.metrics {
+        let (_, iri) = resolve_export_ref(&m.id, m.namespace.as_deref(), &ns_lookup);
+        x.push_str(&format!("  <ofo:Metric rdf:about=\"{}\">\n", xml_escape(&iri)));
+        x.push_str(&format!("    <ofo:id>{}</ofo:id>\n", xml_escape(&m.id)));
+        x.push_str(&format!("    <rdfs:label>{}</rdfs:label>\n", xml_escape(&m.name)));
+        x.push_str(&format!(
+            "    <ofo:additivity>{}</ofo:additivity>\n",
+            xml_escape(&m.safety.additivity)
+        ));
+        x.push_str(&format!("    <ofo:state>{}</ofo:state>\n", xml_escape(&m.state)));
+        if !m.description.is_empty() {
+            x.push_str(&format!(
+                "    <rdfs:comment>{}</rdfs:comment>\n",
+                xml_escape(&m.description)
+            ));
+        }
+        for syn in &m.synonyms {
+            x.push_str(&format!(
+                "    <skos:altLabel>{}</skos:altLabel>\n",
+                xml_escape(syn)
+            ));
+        }
+        if let Some(ns) = &m.namespace {
+            x.push_str(&format!("    <ofo:namespace>{}</ofo:namespace>\n", xml_escape(ns)));
+        }
+        if let Some(unit) = &m.unit {
+            x.push_str(&format!("    <ofo:unit>{}</ofo:unit>\n", xml_escape(unit)));
+        }
+        if let Some(pol) = &m.polarity {
+            x.push_str(&format!("    <ofo:polarity>{}</ofo:polarity>\n", xml_escape(pol)));
+        }
+        if let Some(owner) = &m.owner_model_id {
+            x.push_str(&format!(
+                "    <ofo:ownerModel>{}</ofo:ownerModel>\n",
+                xml_escape(owner)
+            ));
+        }
+        x.push_str("  </ofo:Metric>\n");
+    }
+
+    // Business Rules
+    for r in &ont.rules {
+        let (_, iri) = resolve_export_ref(&r.id, r.namespace.as_deref(), &ns_lookup);
+        x.push_str(&format!(
+            "  <ofo:BusinessRule rdf:about=\"{}\">\n",
+            xml_escape(&iri)
+        ));
+        x.push_str(&format!("    <ofo:id>{}</ofo:id>\n", xml_escape(&r.id)));
+        x.push_str(&format!("    <rdfs:label>{}</rdfs:label>\n", xml_escape(&r.name)));
+        x.push_str(&format!(
+            "    <ofo:statement>{}</ofo:statement>\n",
+            xml_escape(&r.statement)
+        ));
+        x.push_str(&format!("    <ofo:scope>{}</ofo:scope>\n", xml_escape(&r.scope)));
+        x.push_str(&format!(
+            "    <ofo:severity>{}</ofo:severity>\n",
+            xml_escape(&r.severity)
+        ));
+        x.push_str(&format!("    <ofo:state>{}</ofo:state>\n", xml_escape(&r.state)));
+        if let Some(ns) = &r.namespace {
+            x.push_str(&format!("    <ofo:namespace>{}</ofo:namespace>\n", xml_escape(ns)));
+        }
+        for target in &r.targets {
+            x.push_str(&format!("    <ofo:target>{}</ofo:target>\n", xml_escape(target)));
+        }
+        for tag in &r.tags {
+            x.push_str(&format!("    <ofo:tag>{}</ofo:tag>\n", xml_escape(tag)));
+        }
+        x.push_str("  </ofo:BusinessRule>\n");
+    }
+
+    x.push_str("</rdf:RDF>\n");
+    x
+}
+
+// ---- Intermediate RDF Graph representation ----
+
+#[derive(Clone, Debug)]
+enum RdfObj {
+    Iri(String),
+    Blank(String),
+    Literal(String),
+}
+
+impl RdfObj {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Iri(s) | Self::Blank(s) | Self::Literal(s) => s.as_str(),
+        }
+    }
+
+    fn is_named_iri(&self) -> bool {
+        matches!(self, Self::Iri(_))
+    }
+}
+
+struct ParsedRdf {
+    format: String,
+    prefixes: Vec<(String, String)>,
+    triples: Vec<(String, String, RdfObj)>,
+}
+
+// ---- Pure Rust W3C Turtle (.ttl) Parser ----
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TtlTok {
+    AtPrefix,
+    AtBase,
+    Iri(String),
+    Literal(String),
+    Word(String),
+    Dot,
+    Semi,
+    Comma,
+    LBracket,
+    RBracket,
+    LParen,
+    RParen,
+}
+
+fn tokenize_turtle(input: &str) -> Result<Vec<TtlTok>> {
+    let mut toks = Vec::new();
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'.' => {
+                toks.push(TtlTok::Dot);
+                i += 1;
+            }
+            b';' => {
+                toks.push(TtlTok::Semi);
+                i += 1;
+            }
+            b',' => {
+                toks.push(TtlTok::Comma);
+                i += 1;
+            }
+            b'[' => {
+                toks.push(TtlTok::LBracket);
+                i += 1;
+            }
+            b']' => {
+                toks.push(TtlTok::RBracket);
+                i += 1;
+            }
+            b'(' => {
+                toks.push(TtlTok::LParen);
+                i += 1;
+            }
+            b')' => {
+                toks.push(TtlTok::RParen);
+                i += 1;
+            }
+            b'<' => {
+                i += 1;
+                let start = i;
+                while i < len && bytes[i] != b'>' {
+                    if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                        anyhow::bail!("Unterminated Turtle IRI literal");
+                    }
+                    i += 1;
+                }
+                if i >= len {
+                    anyhow::bail!("Unterminated Turtle IRI literal");
+                }
+                toks.push(TtlTok::Iri(input[start..i].to_string()));
+                i += 1;
+            }
+            b'"' | b'\'' => {
+                let q = b;
+                let long = i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q;
+                i += if long { 3 } else { 1 };
+                let mut val = String::new();
+                let mut closed = false;
+                while i < len {
+                    if long && i + 2 < len && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q
+                    {
+                        i += 3;
+                        closed = true;
+                        break;
+                    }
+                    if !long && bytes[i] == q {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 1;
+                        match bytes[i] {
+                            b'n' => {
+                                val.push('\n');
+                                i += 1;
+                            }
+                            b'r' => {
+                                val.push('\r');
+                                i += 1;
+                            }
+                            b't' => {
+                                val.push('\t');
+                                i += 1;
+                            }
+                            b'"' => {
+                                val.push('"');
+                                i += 1;
+                            }
+                            b'\'' => {
+                                val.push('\'');
+                                i += 1;
+                            }
+                            b'\\' => {
+                                val.push('\\');
+                                i += 1;
+                            }
+                            b'u' if i + 4 < len => {
+                                let hex = &input[i + 1..i + 5];
+                                if let Some(ch) =
+                                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                                {
+                                    val.push(ch);
+                                }
+                                i += 5;
+                            }
+                            b'U' if i + 8 < len => {
+                                let hex = &input[i + 1..i + 9];
+                                if let Some(ch) =
+                                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                                {
+                                    val.push(ch);
+                                }
+                                i += 9;
+                            }
+                            _ => {
+                                let ch = input[i..].chars().next().unwrap();
+                                val.push(ch);
+                                i += ch.len_utf8();
+                            }
+                        }
+                    } else {
+                        let ch = input[i..].chars().next().unwrap();
+                        val.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                if !closed {
+                    anyhow::bail!("Unterminated Turtle string literal");
+                }
+                // Consume optional language tag (@en-US) or datatype (^^xsd:string / ^^<...>)
+                if i < len && bytes[i] == b'@' {
+                    i += 1;
+                    while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+                        i += 1;
+                    }
+                } else if i + 1 < len && bytes[i] == b'^' && bytes[i + 1] == b'^' {
+                    i += 2;
+                    if i < len && bytes[i] == b'<' {
+                        while i < len && bytes[i] != b'>' {
+                            i += 1;
+                        }
+                        if i < len {
+                            i += 1;
+                        }
+                    } else {
+                        while i < len
+                            && !bytes[i].is_ascii_whitespace()
+                            && !matches!(bytes[i], b';' | b',' | b']' | b')' | b'#')
+                        {
+                            if bytes[i] == b'.'
+                                && (i + 1 >= len
+                                    || !(bytes[i + 1].is_ascii_alphanumeric()
+                                        || matches!(bytes[i + 1], b'_' | b'-')))
+                            {
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                toks.push(TtlTok::Literal(val));
+            }
+            b'@' => {
+                let start = i;
+                i += 1;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+                    i += 1;
+                }
+                let dir = &input[start..i];
+                if dir == "@prefix" {
+                    toks.push(TtlTok::AtPrefix);
+                } else if dir == "@base" {
+                    toks.push(TtlTok::AtBase);
+                } else {
+                    toks.push(TtlTok::Word(dir.to_string()));
+                }
+            }
+            _ => {
+                let start = i;
+                while i < len {
+                    let c = bytes[i];
+                    if c.is_ascii_whitespace()
+                        || matches!(c, b';' | b',' | b'[' | b']' | b'(' | b')' | b'#' | b'<' | b'"' | b'\'')
+                    {
+                        break;
+                    }
+                    if c == b'.' {
+                        let next_is_id = i + 1 < len
+                            && (bytes[i + 1].is_ascii_alphanumeric()
+                                || matches!(bytes[i + 1], b'_' | b'-'));
+                        if !next_is_id {
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                if i == start {
+                    i += 1;
+                } else {
+                    toks.push(TtlTok::Word(input[start..i].to_string()));
+                }
+            }
+        }
+    }
+    Ok(toks)
+}
+
+struct TurtleParser {
+    toks: Vec<TtlTok>,
+    pos: usize,
+    base_iri: String,
+    prefixes: HashMap<String, String>,
+    declared_prefixes: Vec<(String, String)>,
+    triples: Vec<(String, String, RdfObj)>,
+    bnode_seq: usize,
+}
+
+impl TurtleParser {
+    fn new(toks: Vec<TtlTok>) -> Self {
+        let mut prefixes = HashMap::new();
+        prefixes.insert("rdf".into(), RDF_NS.into());
+        prefixes.insert("rdfs".into(), RDFS_NS.into());
+        prefixes.insert("owl".into(), OWL_NS.into());
+        prefixes.insert("xsd".into(), XSD_NS.into());
+        prefixes.insert("skos".into(), SKOS_NS.into());
+        prefixes.insert("ofo".into(), OFO_NS.into());
+        prefixes.insert("swrl".into(), SWRL_NS.into());
+        Self {
+            toks,
+            pos: 0,
+            base_iri: OFO_NS.to_string(),
+            prefixes,
+            declared_prefixes: Vec::new(),
+            triples: Vec::new(),
+            bnode_seq: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<&TtlTok> {
+        self.toks.get(self.pos)
+    }
+
+    fn next(&mut self) -> Option<TtlTok> {
+        if self.pos < self.toks.len() {
+            let t = self.toks[self.pos].clone();
+            self.pos += 1;
+            Some(t)
+        } else {
+            None
+        }
+    }
+
+    fn next_bnode(&mut self) -> String {
+        self.bnode_seq += 1;
+        format!("_:b{}", self.bnode_seq)
+    }
+
+    fn resolve_iri(&self, raw: &str) -> String {
+        if raw.contains("://") || raw.starts_with("urn:") {
+            raw.to_string()
+        } else if let Some(frag) = raw.strip_prefix('#') {
+            let base = self.base_iri.trim_end_matches('#');
+            format!("{base}#{frag}")
+        } else {
+            format!("{}{}", self.base_iri, raw)
+        }
+    }
+
+    fn expand_qname(&self, word: &str) -> RdfObj {
+        if word == "a" {
+            return RdfObj::Iri(RDF_TYPE.to_string());
+        }
+        if word == "true" || word == "false" {
+            return RdfObj::Literal(word.to_string());
+        }
+        if word.starts_with("_:") {
+            return RdfObj::Blank(word.to_string());
+        }
+        if let Some(colon) = word.find(':') {
+            let pfx = &word[..colon];
+            let local = &word[colon + 1..];
+            if let Some(ns_uri) = self.prefixes.get(pfx) {
+                return RdfObj::Iri(format!("{ns_uri}{local}"));
+            }
+            return RdfObj::Iri(format!("urn:prefix:{pfx}:{local}"));
+        }
+        RdfObj::Literal(word.to_string())
+    }
+
+    fn parse_term(&mut self) -> Result<RdfObj> {
+        match self.next() {
+            Some(TtlTok::Iri(iri)) => Ok(RdfObj::Iri(self.resolve_iri(&iri))),
+            Some(TtlTok::Literal(lit)) => Ok(RdfObj::Literal(lit)),
+            Some(TtlTok::Word(w)) => Ok(self.expand_qname(&w)),
+            Some(TtlTok::LBracket) => {
+                let bn = self.next_bnode();
+                if self.peek() != Some(&TtlTok::RBracket) {
+                    self.parse_pred_obj_list(&bn, Some(&TtlTok::RBracket))?;
+                }
+                if self.peek() == Some(&TtlTok::RBracket) {
+                    self.next();
+                }
+                Ok(RdfObj::Blank(bn))
+            }
+            Some(TtlTok::LParen) => {
+                let list_bn = self.next_bnode();
+                while let Some(tok) = self.peek() {
+                    if tok == &TtlTok::RParen {
+                        self.next();
+                        break;
+                    }
+                    let item = self.parse_term()?;
+                    self.triples.push((
+                        list_bn.clone(),
+                        format!("{RDF_NS}first"),
+                        item,
+                    ));
+                }
+                Ok(RdfObj::Blank(list_bn))
+            }
+            other => anyhow::bail!("Unexpected Turtle token: {other:?}"),
+        }
+    }
+
+    fn parse_pred_obj_list(&mut self, subj: &str, stop_at: Option<&TtlTok>) -> Result<()> {
+        loop {
+            match self.peek() {
+                None | Some(TtlTok::Dot) => break,
+                Some(tok) if stop_at == Some(tok) => break,
+                Some(TtlTok::Semi) => {
+                    self.next();
+                    continue;
+                }
+                _ => {}
+            }
+            let pred_obj = self.parse_term()?;
+            let pred = pred_obj.as_str().to_string();
+            loop {
+                let obj = self.parse_term()?;
+                self.triples.push((subj.to_string(), pred.clone(), obj));
+                if self.peek() == Some(&TtlTok::Comma) {
+                    self.next();
+                    continue;
+                }
+                break;
+            }
+            if self.peek() == Some(&TtlTok::Semi) {
+                self.next();
+                continue;
+            }
+            break;
+        }
+        Ok(())
+    }
+
+    fn parse_all(mut self) -> Result<ParsedRdf> {
+        while let Some(tok) = self.peek().cloned() {
+            match tok {
+                TtlTok::Dot => {
+                    self.next();
+                }
+                TtlTok::AtPrefix => {
+                    self.next();
+                    let pfx = match self.next() {
+                        Some(TtlTok::Word(w)) => w.trim_end_matches(':').to_string(),
+                        other => anyhow::bail!("Expected prefix name after @prefix, got {other:?}"),
+                    };
+                    let iri = match self.next() {
+                        Some(TtlTok::Iri(u)) => u,
+                        other => anyhow::bail!("Expected <IRI> after @prefix {pfx}:, got {other:?}"),
+                    };
+                    if self.peek() == Some(&TtlTok::Dot) {
+                        self.next();
+                    }
+                    self.prefixes.insert(pfx.clone(), iri.clone());
+                    self.declared_prefixes.push((pfx, iri));
+                }
+                TtlTok::AtBase => {
+                    self.next();
+                    if let Some(TtlTok::Iri(u)) = self.next() {
+                        self.base_iri = u;
+                    }
+                    if self.peek() == Some(&TtlTok::Dot) {
+                        self.next();
+                    }
+                }
+                TtlTok::Word(ref w) if w.eq_ignore_ascii_case("prefix") => {
+                    self.next();
+                    let pfx = match self.next() {
+                        Some(TtlTok::Word(w2)) => w2.trim_end_matches(':').to_string(),
+                        other => anyhow::bail!("Expected prefix name after PREFIX, got {other:?}"),
+                    };
+                    let iri = match self.next() {
+                        Some(TtlTok::Iri(u)) => u,
+                        other => anyhow::bail!("Expected <IRI> after PREFIX {pfx}:, got {other:?}"),
+                    };
+                    if self.peek() == Some(&TtlTok::Dot) {
+                        self.next();
+                    }
+                    self.prefixes.insert(pfx.clone(), iri.clone());
+                    self.declared_prefixes.push((pfx, iri));
+                }
+                TtlTok::Word(ref w) if w.eq_ignore_ascii_case("base") => {
+                    self.next();
+                    if let Some(TtlTok::Iri(u)) = self.next() {
+                        self.base_iri = u;
+                    }
+                    if self.peek() == Some(&TtlTok::Dot) {
+                        self.next();
+                    }
+                }
+                _ => {
+                    let subj_term = self.parse_term()?;
+                    let subj = subj_term.as_str().to_string();
+                    if self.peek() == Some(&TtlTok::Dot) {
+                        self.next();
+                        continue;
+                    }
+                    self.parse_pred_obj_list(&subj, None)?;
+                    if self.peek() == Some(&TtlTok::Dot) {
+                        self.next();
+                    }
+                }
+            }
+        }
+        Ok(ParsedRdf {
+            format: "turtle".to_string(),
+            prefixes: self.declared_prefixes,
+            triples: self.triples,
+        })
+    }
+}
+
+fn parse_turtle(content: &str) -> Result<ParsedRdf> {
+    let toks = tokenize_turtle(content)?;
+    TurtleParser::new(toks).parse_all()
+}
+
+// ---- Pure Rust W3C RDF/XML (OWL) Parser ----
+
+#[derive(Debug)]
+struct XmlElem {
+    tag: String,
+    attrs: Vec<(String, String)>,
+    children: Vec<XmlElem>,
+    text: String,
+}
+
+struct XmlCursor<'a> {
+    s: &'a str,
+    pos: usize,
+}
+
+impl<'a> XmlCursor<'a> {
+    fn new(s: &'a str) -> Self {
+        Self { s, pos: 0 }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.s[self.pos..]
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.s.len() {
+            let b = self.s.as_bytes()[self.pos];
+            if b.is_ascii_whitespace() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn skip_misc(&mut self) {
+        loop {
+            self.skip_ws();
+            if self.rest().starts_with("<?") {
+                if let Some(end) = self.rest().find("?>") {
+                    self.pos += end + 2;
+                    continue;
+                }
+            }
+            if self.rest().starts_with("<!--") {
+                if let Some(end) = self.rest().find("-->") {
+                    self.pos += end + 3;
+                    continue;
+                }
+            }
+            if self.rest().starts_with("<!DOCTYPE") || self.rest().starts_with("<!doctype") {
+                let mut depth = 0usize;
+                let bytes = self.s.as_bytes();
+                while self.pos < bytes.len() {
+                    match bytes[self.pos] {
+                        b'[' => depth += 1,
+                        b']' => depth = depth.saturating_sub(1),
+                        b'>' if depth == 0 => {
+                            self.pos += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    self.pos += 1;
+                }
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn parse_name(&mut self) -> String {
+        let start = self.pos;
+        let bytes = self.s.as_bytes();
+        while self.pos < bytes.len() {
+            let b = bytes[self.pos];
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        self.s[start..self.pos].to_string()
+    }
+
+    fn parse_element(&mut self, depth: usize) -> Result<XmlElem> {
+        if depth > 64 {
+            anyhow::bail!("RDF/XML nesting depth limit exceeded");
+        }
+        self.skip_misc();
+        if !self.rest().starts_with('<') || self.rest().starts_with("</") {
+            anyhow::bail!("Expected XML opening tag");
+        }
+        self.pos += 1;
+        let tag = self.parse_name();
+        if tag.is_empty() {
+            anyhow::bail!("Empty XML tag name");
+        }
+        let mut attrs = Vec::new();
+        let mut self_closing = false;
+        loop {
+            self.skip_ws();
+            if self.rest().starts_with("/>") {
+                self.pos += 2;
+                self_closing = true;
+                break;
+            }
+            if self.rest().starts_with('>') {
+                self.pos += 1;
+                break;
+            }
+            if self.pos >= self.s.len() {
+                anyhow::bail!("Unterminated XML tag <{tag}>");
+            }
+            let attr_name = self.parse_name();
+            if attr_name.is_empty() {
+                anyhow::bail!("Unexpected character inside XML tag <{tag}>");
+            }
+            self.skip_ws();
+            if !self.rest().starts_with('=') {
+                anyhow::bail!("Expected '=' after XML attribute '{attr_name}'");
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let quote = self.s.as_bytes().get(self.pos).copied();
+            if quote != Some(b'"') && quote != Some(b'\'') {
+                anyhow::bail!("Expected quoted value for XML attribute '{attr_name}'");
+            }
+            let q = quote.unwrap() as char;
+            self.pos += 1;
+            let val_start = self.pos;
+            let Some(rel_end) = self.rest().find(q) else {
+                anyhow::bail!("Unterminated value for XML attribute '{attr_name}'");
+            };
+            let raw_val = &self.s[val_start..val_start + rel_end];
+            self.pos += rel_end + 1;
+            attrs.push((attr_name, xml_unescape(raw_val)));
+        }
+
+        let mut children = Vec::new();
+        let mut text = String::new();
+        if !self_closing {
+            loop {
+                if self.pos >= self.s.len() {
+                    anyhow::bail!("Unclosed XML element <{tag}>");
+                }
+                if self.rest().starts_with("</") {
+                    self.pos += 2;
+                    let _end_tag = self.parse_name();
+                    self.skip_ws();
+                    if self.rest().starts_with('>') {
+                        self.pos += 1;
+                    }
+                    break;
+                }
+                if self.rest().starts_with("<!--") {
+                    if let Some(end) = self.rest().find("-->") {
+                        self.pos += end + 3;
+                        continue;
+                    }
+                    anyhow::bail!("Unterminated XML comment");
+                }
+                if self.rest().starts_with("<![CDATA[") {
+                    self.pos += 9;
+                    if let Some(end) = self.rest().find("]]>") {
+                        text.push_str(&self.rest()[..end]);
+                        self.pos += end + 3;
+                        continue;
+                    }
+                    anyhow::bail!("Unterminated XML CDATA section");
+                }
+                if self.rest().starts_with('<') {
+                    children.push(self.parse_element(depth + 1)?);
+                } else if let Some(lt) = self.rest().find('<') {
+                    text.push_str(&xml_unescape(&self.rest()[..lt]));
+                    self.pos += lt;
+                } else {
+                    text.push_str(&xml_unescape(self.rest()));
+                    self.pos = self.s.len();
+                }
+            }
+        }
+        Ok(XmlElem {
+            tag,
+            attrs,
+            children,
+            text,
+        })
+    }
+}
+
+fn expand_xml_qname(qname: &str, ns_map: &HashMap<String, String>) -> String {
+    if qname.contains("://") {
+        return qname.to_string();
+    }
+    if let Some(colon) = qname.find(':') {
+        let pfx = &qname[..colon];
+        let local = &qname[colon + 1..];
+        if let Some(uri) = ns_map.get(pfx) {
+            return format!("{uri}{local}");
+        }
+        return format!("urn:prefix:{pfx}:{local}");
+    }
+    if let Some(def) = ns_map.get("") {
+        return format!("{def}{qname}");
+    }
+    format!("{OFO_NS}{qname}")
+}
+
+fn resolve_xml_iri(raw: &str, base: &str) -> String {
+    let t = raw.trim();
+    if t.contains("://") || t.starts_with("urn:") {
+        t.to_string()
+    } else if let Some(frag) = t.strip_prefix('#') {
+        let clean_base = base.trim_end_matches('#');
+        format!("{clean_base}#{frag}")
+    } else if base.ends_with('#') || base.ends_with('/') {
+        format!("{base}{t}")
+    } else {
+        format!("{base}#{t}")
+    }
+}
+
+fn extract_xml_node(
+    elem: &XmlElem,
+    parent_ns: &HashMap<String, String>,
+    parent_base: &str,
+    declared_prefixes: &mut Vec<(String, String)>,
+    triples: &mut Vec<(String, String, RdfObj)>,
+    bnode_seq: &mut usize,
+) -> RdfObj {
+    let mut ns_map = parent_ns.clone();
+    let mut base = parent_base.to_string();
+    for (k, v) in &elem.attrs {
+        if k == "xmlns" {
+            ns_map.insert(String::new(), v.clone());
+            if base == OFO_NS {
+                base = v.clone();
+            }
+        } else if let Some(pfx) = k.strip_prefix("xmlns:") {
+            ns_map.insert(pfx.to_string(), v.clone());
+            if !declared_prefixes.iter().any(|(p, _)| p == pfx) {
+                declared_prefixes.push((pfx.to_string(), v.clone()));
+            }
+        } else if k == "xml:base" {
+            base = v.clone();
+        }
+    }
+
+    let get_attr = |target_iri: &str| -> Option<&str> {
+        elem.attrs
+            .iter()
+            .find(|(k, _)| expand_xml_qname(k, &ns_map) == target_iri)
+            .map(|(_, v)| v.as_str())
+    };
+
+    let subj_obj = if let Some(about) = get_attr(&format!("{RDF_NS}about")) {
+        RdfObj::Iri(resolve_xml_iri(about, &base))
+    } else if let Some(id) = get_attr(&format!("{RDF_NS}ID")) {
+        let clean_base = base.trim_end_matches('#');
+        RdfObj::Iri(format!("{clean_base}#{id}"))
+    } else if let Some(nid) = get_attr(&format!("{RDF_NS}nodeID")) {
+        RdfObj::Blank(format!("_:{nid}"))
+    } else {
+        *bnode_seq += 1;
+        RdfObj::Blank(format!("_:x{}", *bnode_seq))
+    };
+    let subj = subj_obj.as_str().to_string();
+
+    let elem_type = expand_xml_qname(&elem.tag, &ns_map);
+    if elem_type != format!("{RDF_NS}Description") {
+        triples.push((subj.clone(), RDF_TYPE.to_string(), RdfObj::Iri(elem_type)));
+    }
+
+    for (k, v) in &elem.attrs {
+        if k == "xmlns" || k.starts_with("xmlns:") || k.starts_with("xml:") {
+            continue;
+        }
+        let expanded = expand_xml_qname(k, &ns_map);
+        if expanded == format!("{RDF_NS}about")
+            || expanded == format!("{RDF_NS}ID")
+            || expanded == format!("{RDF_NS}nodeID")
+            || expanded == format!("{RDF_NS}parseType")
+        {
+            continue;
+        }
+        triples.push((subj.clone(), expanded, RdfObj::Literal(v.clone())));
+    }
+
+    for child in &elem.children {
+        let mut child_ns = ns_map.clone();
+        let mut child_base = base.clone();
+        for (k, v) in &child.attrs {
+            if k == "xmlns" {
+                child_ns.insert(String::new(), v.clone());
+            } else if let Some(pfx) = k.strip_prefix("xmlns:") {
+                child_ns.insert(pfx.to_string(), v.clone());
+                if !declared_prefixes.iter().any(|(p, _)| p == pfx) {
+                    declared_prefixes.push((pfx.to_string(), v.clone()));
+                }
+            } else if k == "xml:base" {
+                child_base = v.clone();
+            }
+        }
+        let pred = expand_xml_qname(&child.tag, &child_ns);
+        let child_attr = |target_iri: &str| -> Option<&str> {
+            child
+                .attrs
+                .iter()
+                .find(|(k, _)| expand_xml_qname(k, &child_ns) == target_iri)
+                .map(|(_, v)| v.as_str())
+        };
+
+        if let Some(res) = child_attr(&format!("{RDF_NS}resource")) {
+            triples.push((
+                subj.clone(),
+                pred,
+                RdfObj::Iri(resolve_xml_iri(res, &child_base)),
+            ));
+        } else if let Some(nid) = child_attr(&format!("{RDF_NS}nodeID")) {
+            triples.push((subj.clone(), pred, RdfObj::Blank(format!("_:{nid}"))));
+        } else if child_attr(&format!("{RDF_NS}parseType")) == Some("Collection") {
+            *bnode_seq += 1;
+            let list_bn = format!("_:xlist{}", *bnode_seq);
+            triples.push((subj.clone(), pred, RdfObj::Blank(list_bn.clone())));
+            for item_el in &child.children {
+                let item_obj = extract_xml_node(
+                    item_el,
+                    &child_ns,
+                    &child_base,
+                    declared_prefixes,
+                    triples,
+                    bnode_seq,
+                );
+                triples.push((list_bn.clone(), format!("{RDF_NS}first"), item_obj));
+            }
+        } else if !child.children.is_empty() {
+            for nested in &child.children {
+                let nested_obj = extract_xml_node(
+                    nested,
+                    &child_ns,
+                    &child_base,
+                    declared_prefixes,
+                    triples,
+                    bnode_seq,
+                );
+                triples.push((subj.clone(), pred.clone(), nested_obj));
+            }
+        } else {
+            let txt = child.text.trim();
+            if !txt.is_empty() {
+                triples.push((subj.clone(), pred, RdfObj::Literal(txt.to_string())));
+            }
+        }
+    }
+
+    subj_obj
+}
+
+fn parse_owl_xml(content: &str) -> Result<ParsedRdf> {
+    let mut cursor = XmlCursor::new(content);
+    let root = cursor.parse_element(0)?;
+
+    let mut ns_map: HashMap<String, String> = HashMap::new();
+    ns_map.insert("rdf".into(), RDF_NS.into());
+    ns_map.insert("rdfs".into(), RDFS_NS.into());
+    ns_map.insert("owl".into(), OWL_NS.into());
+    ns_map.insert("xsd".into(), XSD_NS.into());
+    ns_map.insert("skos".into(), SKOS_NS.into());
+    ns_map.insert("ofo".into(), OFO_NS.into());
+    ns_map.insert("swrl".into(), SWRL_NS.into());
+
+    let mut declared_prefixes: Vec<(String, String)> = Vec::new();
+    let mut base = OFO_NS.to_string();
+    for (k, v) in &root.attrs {
+        if k == "xmlns" {
+            ns_map.insert(String::new(), v.clone());
+            base = v.clone();
+        } else if let Some(pfx) = k.strip_prefix("xmlns:") {
+            ns_map.insert(pfx.to_string(), v.clone());
+            declared_prefixes.push((pfx.to_string(), v.clone()));
+        } else if k == "xml:base" {
+            base = v.clone();
+        }
+    }
+
+    let root_expanded = expand_xml_qname(&root.tag, &ns_map);
+    let mut triples = Vec::new();
+    let mut bnode_seq = 0usize;
+
+    if root_expanded == format!("{RDF_NS}RDF") {
+        for child in &root.children {
+            let _ = extract_xml_node(
+                child,
+                &ns_map,
+                &base,
+                &mut declared_prefixes,
+                &mut triples,
+                &mut bnode_seq,
+            );
+        }
+    } else {
+        let _ = extract_xml_node(
+            &root,
+            &ns_map,
+            &base,
+            &mut declared_prefixes,
+            &mut triples,
+            &mut bnode_seq,
+        );
+    }
+
+    Ok(ParsedRdf {
+        format: "owl".to_string(),
+        prefixes: declared_prefixes,
+        triples,
+    })
+}
+
+/// Import a W3C RDF / Turtle (`.ttl`) or OWL RDF/XML (`.owl` / `.rdf`) ontology into a validated
+/// `VirtualOntology` alongside a structured `ImportReport` (`preserved` / `adjusted` / `unsupported`).
+/// Auto-detects Turtle vs RDF/XML when `format_hint` is `None` or `"auto"`.
+pub fn import_rdf_ontology(
+    content: &str,
+    format_hint: Option<&str>,
+) -> Result<(VirtualOntology, ImportReport)> {
+    let trimmed = content.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("RDF/OWL import content is empty");
+    }
+
+    let detected_fmt = match format_hint.map(|s| s.trim().to_lowercase()).as_deref() {
+        None | Some("") | Some("auto") => {
+            if trimmed.starts_with('<') {
+                "owl"
+            } else {
+                "turtle"
+            }
+        }
+        Some("turtle") | Some("ttl") => "turtle",
+        Some("owl") | Some("rdf") | Some("rdfxml") | Some("xml") => "owl",
+        Some(other) => {
+            anyhow::bail!("Unsupported RDF import format '{other}'. Expected: auto, turtle (ttl), or owl (rdf)")
+        }
+    };
+
+    let parsed = if detected_fmt == "owl" {
+        parse_owl_xml(trimmed)?
+    } else {
+        parse_turtle(trimmed)?
+    };
+
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let prov = Provenance {
+        source: "steward".to_string(),
+        updated_at: now.clone(),
+        actor: Some(format!("rdf_{}_import", parsed.format)),
+        decision_ref: None,
+    };
+
+    // Group triples by subject while preserving insertion order
+    let mut subject_order: Vec<String> = Vec::new();
+    let mut by_subj: HashMap<String, Vec<(String, RdfObj)>> = HashMap::new();
+    for (s, p, o) in &parsed.triples {
+        if !by_subj.contains_key(s) {
+            subject_order.push(s.clone());
+        }
+        by_subj
+            .entry(s.clone())
+            .or_default()
+            .push((p.clone(), o.clone()));
+    }
+
+    let get_lit = |subj: &str, pred: &str| -> Option<String> {
+        by_subj.get(subj).and_then(|list| {
+            list.iter()
+                .find(|(p, _)| p == pred)
+                .map(|(_, o)| o.as_str().to_string())
+        })
+    };
+    let get_all = |subj: &str, pred: &str| -> Vec<RdfObj> {
+        by_subj
+            .get(subj)
+            .map(|list| {
+                list.iter()
+                    .filter(|(p, _)| p == pred)
+                    .map(|(_, o)| o.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let has_type = |subj: &str, ty: &str| -> bool {
+        by_subj.get(subj).is_some_and(|list| {
+            list.iter()
+                .any(|(p, o)| p == RDF_TYPE && o.as_str() == ty)
+        })
+    };
+
+    let mut report = ImportReport {
+        format: parsed.format.clone(),
+        ..Default::default()
+    };
+    let push_unique = |vec: &mut Vec<String>, msg: String| {
+        if !vec.contains(&msg) {
+            vec.push(msg);
+        }
+    };
+
+    // 1. Detect unsupported OWL / SWRL axioms transparently
+    let unsupported_types: &[(&str, &str)] = &[
+        ("http://www.w3.org/2002/07/owl#Restriction", "owl:Restriction"),
+        (
+            "http://www.w3.org/2002/07/owl#AllDisjointClasses",
+            "owl:AllDisjointClasses",
+        ),
+        (
+            "http://www.w3.org/2002/07/owl#AllDifferent",
+            "owl:AllDifferent",
+        ),
+        (
+            "http://www.w3.org/2002/07/owl#NegativePropertyAssertion",
+            "owl:NegativePropertyAssertion",
+        ),
+        (
+            "http://www.w3.org/2002/07/owl#TransitiveProperty",
+            "owl:TransitiveProperty",
+        ),
+        (
+            "http://www.w3.org/2002/07/owl#SymmetricProperty",
+            "owl:SymmetricProperty",
+        ),
+        (
+            "http://www.w3.org/2002/07/owl#FunctionalProperty",
+            "owl:FunctionalProperty",
+        ),
+        (
+            "http://www.w3.org/2002/07/owl#InverseFunctionalProperty",
+            "owl:InverseFunctionalProperty",
+        ),
+        ("http://www.w3.org/2003/11/swrl#Imp", "swrl:Imp"),
+    ];
+    let unsupported_preds: &[(&str, &str)] = &[
+        ("http://www.w3.org/2002/07/owl#unionOf", "owl:unionOf"),
+        (
+            "http://www.w3.org/2002/07/owl#intersectionOf",
+            "owl:intersectionOf",
+        ),
+        (
+            "http://www.w3.org/2002/07/owl#equivalentClass",
+            "owl:equivalentClass",
+        ),
+        (
+            "http://www.w3.org/2002/07/owl#disjointWith",
+            "owl:disjointWith",
+        ),
+        (
+            "http://www.w3.org/2002/07/owl#complementOf",
+            "owl:complementOf",
+        ),
+        ("http://www.w3.org/2002/07/owl#oneOf", "owl:oneOf"),
+        (
+            "http://www.w3.org/2002/07/owl#propertyChainAxiom",
+            "owl:propertyChainAxiom",
+        ),
+        ("http://www.w3.org/2002/07/owl#hasKey", "owl:hasKey"),
+        (
+            "http://www.w3.org/2002/07/owl#disjointUnionOf",
+            "owl:disjointUnionOf",
+        ),
+        ("http://www.w3.org/2002/07/owl#sameAs", "owl:sameAs"),
+        (
+            "http://www.w3.org/2002/07/owl#differentFrom",
+            "owl:differentFrom",
+        ),
+    ];
+
+    for (s, p, o) in &parsed.triples {
+        if p == RDF_TYPE {
+            if let Some((_, label)) = unsupported_types
+                .iter()
+                .find(|(iri, _)| *iri == o.as_str())
+            {
+                let ctx = get_lit(s, RDFS_LABEL).unwrap_or_else(|| iri_local_name(s));
+                push_unique(
+                    &mut report.unsupported,
+                    format!("{label} on '{ctx}' (outside Semantic-Model ontology scope)"),
+                );
+            } else if o.as_str().starts_with(SWRL_NS) {
+                let ctx = iri_local_name(o.as_str());
+                push_unique(
+                    &mut report.unsupported,
+                    format!("swrl:{ctx} on '{}' (SWRL rules are outside Semantic-Model scope)", iri_local_name(s)),
+                );
+            }
+        }
+        if let Some((_, label)) = unsupported_preds.iter().find(|(iri, _)| *iri == p.as_str()) {
+            let ctx = get_lit(s, RDFS_LABEL).unwrap_or_else(|| iri_local_name(s));
+            push_unique(
+                &mut report.unsupported,
+                format!("{label} on '{ctx}' (OWL logical axiom not enforced in Semantic Models)"),
+            );
+        }
+    }
+
+    // 2. Header metadata (owl:Ontology)
+    let mut ont_version = format!(
+        "v1-import-{}",
+        chrono::Utc::now().format("%Y%m%d%H%M%S")
+    );
+    let mut ont_generated_at = now.clone();
+    for s in &subject_order {
+        if has_type(s, OWL_ONTOLOGY) {
+            if let Some(v) = get_lit(s, OWL_VERSION_INFO).filter(|v| !v.trim().is_empty()) {
+                ont_version = v;
+            }
+            if let Some(g) = get_lit(s, &format!("{OFO_NS}generatedAt"))
+                .filter(|g| !g.trim().is_empty())
+            {
+                ont_generated_at = g;
+            }
+            break;
+        }
+    }
+
+    // 3. Namespaces (explicit ofo:Namespace first, then custom @prefix / xmlns declarations)
+    let mut namespaces: Vec<OntologyNamespace> = Vec::new();
+    let mut ns_id_set: HashSet<String> = HashSet::new();
+    let mut prefix_to_ns_id: HashMap<String, String> = HashMap::new();
+    let mut uri_to_ns_id: HashMap<String, String> = HashMap::new();
+
+    for s in &subject_order {
+        if has_type(s, &format!("{OFO_NS}Namespace")) {
+            let id = get_lit(s, &format!("{OFO_NS}id"))
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| format!("ns.{}", slug(&iri_local_name(s))));
+            if !ns_id_set.insert(id.clone()) {
+                continue;
+            }
+            let name = get_lit(s, RDFS_LABEL)
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| id.strip_prefix("ns.").unwrap_or(&id).to_string());
+            let description = get_lit(s, RDFS_COMMENT).unwrap_or_default();
+            let owner_team = get_lit(s, &format!("{OFO_NS}ownerTeam"));
+            let state = normalize_state(get_lit(s, &format!("{OFO_NS}state")).as_deref());
+            if let Some(pfx) = get_lit(s, &format!("{OFO_NS}prefix")) {
+                prefix_to_ns_id.insert(pfx.clone(), id.clone());
+                if let Some((_, uri)) = parsed.prefixes.iter().find(|(p, _)| p == &pfx) {
+                    uri_to_ns_id.insert(uri.clone(), id.clone());
+                }
+            }
+            namespaces.push(OntologyNamespace {
+                id,
+                name,
+                description,
+                owner_team,
+                state,
+                locked: false,
+                provenance: prov.clone(),
+            });
+        }
+    }
+
+    let std_prefixes: HashSet<&str> = [
+        "rdf", "rdfs", "owl", "xsd", "skos", "ofo", "xml", "swrl", "dc", "dcterms",
+    ]
+    .into_iter()
+    .collect();
+    for (pfx, uri) in &parsed.prefixes {
+        let pl = pfx.trim().to_lowercase();
+        if pl.is_empty()
+            || std_prefixes.contains(pl.as_str())
+            || uri == RDF_NS
+            || uri == RDFS_NS
+            || uri == OWL_NS
+            || uri == XSD_NS
+            || uri == SKOS_NS
+            || uri == OFO_NS
+            || uri == SWRL_NS
+        {
+            continue;
+        }
+        if let Some(existing_id) = prefix_to_ns_id.get(pfx) {
+            uri_to_ns_id.insert(uri.clone(), existing_id.clone());
+            continue;
+        }
+        let id = format!("ns.{}", slug(pfx));
+        if ns_id_set.insert(id.clone()) {
+            namespaces.push(OntologyNamespace {
+                id: id.clone(),
+                name: pfx.clone(),
+                description: format!("Imported RDF namespace '{pfx}' ({uri})"),
+                owner_team: None,
+                state: "auto".to_string(),
+                locked: false,
+                provenance: prov.clone(),
+            });
+        }
+        prefix_to_ns_id.insert(pfx.clone(), id.clone());
+        uri_to_ns_id.insert(uri.clone(), id);
+    }
+
+    let resolve_item_ns = |subj: &str, explicit_ns: Option<String>, ns_list: &mut Vec<OntologyNamespace>, ns_ids: &mut HashSet<String>| -> Option<String> {
+        if let Some(ns_val) = explicit_ns.filter(|v| !v.trim().is_empty()) {
+            if !ns_list.is_empty() && !ns_ids.contains(&ns_val) {
+                ns_ids.insert(ns_val.clone());
+                ns_list.push(OntologyNamespace {
+                    id: ns_val.clone(),
+                    name: ns_val.strip_prefix("ns.").unwrap_or(&ns_val).to_string(),
+                    description: "Auto-registered namespace referenced by imported RDF resource".to_string(),
+                    owner_team: None,
+                    state: "auto".to_string(),
+                    locked: false,
+                    provenance: prov.clone(),
+                });
+            }
+            return Some(ns_val);
+        }
+        for (uri, ns_id) in &uri_to_ns_id {
+            if subj.starts_with(uri.as_str()) {
+                return Some(ns_id.clone());
+            }
+        }
+        None
+    };
+
+    // 4. Semantic Models (ofo:SemanticModel, when round-tripping)
+    let mut models: Vec<OntologyModel> = Vec::new();
+    let mut model_id_set: HashSet<String> = HashSet::new();
+    for s in &subject_order {
+        if has_type(s, &format!("{OFO_NS}SemanticModel")) {
+            let mid = get_lit(s, &format!("{OFO_NS}modelId"))
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| iri_local_name(s));
+            if !model_id_set.insert(mid.clone()) {
+                continue;
+            }
+            let status = match get_lit(s, &format!("{OFO_NS}status")).as_deref() {
+                Some(st @ ("certified" | "promoted" | "working" | "deprecated")) => st.to_string(),
+                _ => "working".to_string(),
+            };
+            let ns = resolve_item_ns(
+                s,
+                get_lit(s, &format!("{OFO_NS}namespace")),
+                &mut namespaces,
+                &mut ns_id_set,
+            );
+            models.push(OntologyModel {
+                model_id: mid.clone(),
+                workspace_id: get_lit(s, &format!("{OFO_NS}workspaceId"))
+                    .unwrap_or_else(|| "ws-imported".to_string()),
+                workspace_name: get_lit(s, &format!("{OFO_NS}workspaceName"))
+                    .unwrap_or_else(|| "Imported".to_string()),
+                name: get_lit(s, RDFS_LABEL).unwrap_or(mid),
+                domain: get_lit(s, &format!("{OFO_NS}domain")).unwrap_or_default(),
+                namespace: ns,
+                status,
+                default_date_column: None,
+                schema_hash: get_lit(s, &format!("{OFO_NS}schemaHash"))
+                    .unwrap_or_else(|| "imported".to_string()),
+                refresh_gen: get_lit(s, &format!("{OFO_NS}refreshGen"))
+                    .unwrap_or_else(|| "import-1".to_string()),
+                locked: false,
+                quality: None,
+            });
+        }
+    }
+
+    // 5. Concepts (owl:Class / rdfs:Class)
+    let mut concepts: Vec<OntologyConcept> = Vec::new();
+    let mut concept_iri_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut used_concept_ids: HashSet<String> = HashSet::new();
+    let mut raw_subclass_pairs: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut raw_concept_sp_iris: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut external_keyless_count = 0usize;
+    let mut synonym_count = 0usize;
+
+    for s in &subject_order {
+        if s.starts_with("_:") {
+            continue;
+        }
+        if !has_type(s, OWL_CLASS) && !has_type(s, RDFS_CLASS) {
+            continue;
+        }
+        let local = iri_local_name(s);
+        let name = get_lit(s, RDFS_LABEL)
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| local.clone());
+        let has_ofo_id = get_lit(s, &format!("{OFO_NS}id")).is_some();
+        let base_id = get_lit(s, &format!("{OFO_NS}id"))
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| format!("concept.{}", slug(&local)));
+        let mut cid = base_id.clone();
+        let mut seq = 2usize;
+        while !used_concept_ids.insert(cid.clone()) {
+            cid = format!("{base_id}_{seq}");
+            seq += 1;
+        }
+        let description = get_lit(s, RDFS_COMMENT).unwrap_or_default();
+        let synonyms: Vec<String> = get_all(s, SKOS_ALT_LABEL)
+            .into_iter()
+            .map(|o| o.as_str().to_string())
+            .filter(|v| !v.trim().is_empty())
+            .collect();
+        synonym_count += synonyms.len();
+        let explicit_keyless = get_lit(s, &format!("{OFO_NS}keyless"))
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let keyless = if has_ofo_id {
+            explicit_keyless
+        } else {
+            external_keyless_count += 1;
+            true
+        };
+        let key_type = get_lit(s, &format!("{OFO_NS}keyType")).unwrap_or_default();
+        let state = normalize_state(get_lit(s, &format!("{OFO_NS}state")).as_deref());
+        let ns = resolve_item_ns(
+            s,
+            get_lit(s, &format!("{OFO_NS}namespace")),
+            &mut namespaces,
+            &mut ns_id_set,
+        );
+
+        let parents: Vec<String> = get_all(s, RDFS_SUBCLASS_OF)
+            .into_iter()
+            .filter(|o| o.is_named_iri())
+            .map(|o| o.as_str().to_string())
+            .filter(|p| {
+                p != OWL_THING
+                    && !p.starts_with(OWL_NS)
+                    && !p.starts_with(RDFS_NS)
+                    && !p.starts_with(RDF_NS)
+            })
+            .collect();
+        let sp_iris: Vec<String> = get_all(s, &format!("{OFO_NS}sharedProperty"))
+            .into_iter()
+            .map(|o| o.as_str().to_string())
+            .collect();
+
+        let idx = concepts.len();
+        concept_iri_to_idx.insert(s.clone(), idx);
+        raw_subclass_pairs.push((idx, parents));
+        raw_concept_sp_iris.push((idx, sp_iris));
+        concepts.push(OntologyConcept {
+            id: cid,
+            name,
+            description,
+            synonyms,
+            namespace: ns,
+            extends: None,
+            keyless,
+            key_type,
+            properties: Vec::new(),
+            shared_property_refs: Vec::new(),
+            bindings: Vec::new(),
+            state,
+            locked: false,
+            provenance: prov.clone(),
+        });
+    }
+
+    if external_keyless_count > 0 {
+        push_unique(
+            &mut report.adjusted,
+            format!(
+                "Marked {external_keyless_count} external RDF class(es) keyless=true (state='auto') until bound to Semantic Model tables"
+            ),
+        );
+    }
+
+    // Ensure any named rdfs:subClassOf parent IRI not explicitly typed as owl:Class gets a keyless stub concept
+    for (_, parents) in &raw_subclass_pairs {
+        for p_iri in parents {
+            if !concept_iri_to_idx.contains_key(p_iri) {
+                let local = iri_local_name(p_iri);
+                let base_id = format!("concept.{}", slug(&local));
+                let mut cid = base_id.clone();
+                let mut seq = 2usize;
+                while !used_concept_ids.insert(cid.clone()) {
+                    cid = format!("{base_id}_{seq}");
+                    seq += 1;
+                }
+                let ns = resolve_item_ns(p_iri, None, &mut namespaces, &mut ns_id_set);
+                let idx = concepts.len();
+                concept_iri_to_idx.insert(p_iri.clone(), idx);
+                concepts.push(OntologyConcept {
+                    id: cid,
+                    name: local.clone(),
+                    description: String::new(),
+                    synonyms: Vec::new(),
+                    namespace: ns,
+                    extends: None,
+                    keyless: true,
+                    key_type: String::new(),
+                    properties: Vec::new(),
+                    shared_property_refs: Vec::new(),
+                    bindings: Vec::new(),
+                    state: "auto".to_string(),
+                    locked: false,
+                    provenance: prov.clone(),
+                });
+                push_unique(
+                    &mut report.adjusted,
+                    format!("Created keyless base concept for referenced superclass '{local}'"),
+                );
+            }
+        }
+    }
+
+    // Resolve single inheritance (`extends`) with cycle protection
+    let mut extends_count = 0usize;
+    let mut extends_idx_map: HashMap<usize, usize> = HashMap::new();
+    for (idx, parents) in &raw_subclass_pairs {
+        if parents.len() > 1 {
+            push_unique(
+                &mut report.adjusted,
+                format!(
+                    "Concept '{}' had {} rdfs:subClassOf parents; preserved primary parent (single-inheritance Semantic Model constraint)",
+                    concepts[*idx].name,
+                    parents.len()
+                ),
+            );
+        }
+        for p_iri in parents {
+            let Some(&p_idx) = concept_iri_to_idx.get(p_iri) else {
+                continue;
+            };
+            if p_idx == *idx {
+                push_unique(
+                    &mut report.adjusted,
+                    format!("Removed self-inheritance cycle on '{}'", concepts[*idx].name),
+                );
+                continue;
+            }
+            // Check cycle before accepting edge idx -> p_idx
+            let mut cur = p_idx;
+            let mut creates_cycle = false;
+            let mut visited = HashSet::new();
+            visited.insert(*idx);
+            loop {
+                if !visited.insert(cur) {
+                    creates_cycle = true;
+                    break;
+                }
+                match extends_idx_map.get(&cur) {
+                    Some(&next) => cur = next,
+                    None => break,
+                }
+            }
+            if creates_cycle {
+                push_unique(
+                    &mut report.adjusted,
+                    format!(
+                        "Broke rdfs:subClassOf cycle on '{}' -> '{}'",
+                        concepts[*idx].name, concepts[p_idx].name
+                    ),
+                );
+                continue;
+            }
+            extends_idx_map.insert(*idx, p_idx);
+            concepts[*idx].extends = Some(concepts[p_idx].id.clone());
+            extends_count += 1;
+            break;
+        }
+    }
+
+    // 6. Datatype Properties (owl:DatatypeProperty -> sharedProperties[] + concept properties[])
+    let mut shared_properties: Vec<SharedProperty> = Vec::new();
+    let mut sp_iri_to_id: HashMap<String, String> = HashMap::new();
+    let mut used_sp_ids: HashSet<String> = HashSet::new();
+    let mut attached_prop_count = 0usize;
+
+    // Pass 6a: Explicit ofo:SharedProperty and external owl:DatatypeProperty -> sharedProperties[]
+    for s in &subject_order {
+        if s.starts_with("_:") || !has_type(s, OWL_DATATYPE_PROP) {
+            continue;
+        }
+        let is_explicit_concept_prop = has_type(s, &format!("{OFO_NS}ConceptProperty"));
+        if is_explicit_concept_prop {
+            continue;
+        }
+        let local = iri_local_name(s);
+        let name = get_lit(s, RDFS_LABEL)
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| local.clone());
+        let base_id = get_lit(s, &format!("{OFO_NS}id"))
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| format!("prop.{}", slug(&local)));
+        let mut sp_id = base_id.clone();
+        let mut seq = 2usize;
+        while !used_sp_ids.insert(sp_id.clone()) {
+            sp_id = format!("{base_id}_{seq}");
+            seq += 1;
+        }
+        let data_type = if let Some(explicit_dt) =
+            get_lit(s, &format!("{OFO_NS}dataType")).filter(|v| !v.trim().is_empty())
+        {
+            explicit_dt
+        } else if let Some(range_obj) = get_all(s, RDFS_RANGE).into_iter().next() {
+            let (dt, unmapped) = rdf_data_type_from_xsd(range_obj.as_str());
+            if let Some(u) = unmapped {
+                push_unique(
+                    &mut report.adjusted,
+                    format!("Mapped unsupported XSD datatype 'xsd:{u}' on property '{name}' to 'String'"),
+                );
+            }
+            dt
+        } else {
+            "String".to_string()
+        };
+        let description = get_lit(s, RDFS_COMMENT).unwrap_or_default();
+        let synonyms: Vec<String> = get_all(s, SKOS_ALT_LABEL)
+            .into_iter()
+            .map(|o| o.as_str().to_string())
+            .filter(|v| !v.trim().is_empty())
+            .collect();
+        synonym_count += synonyms.len();
+        let unit = get_lit(s, &format!("{OFO_NS}unit"));
+        let state = normalize_state(get_lit(s, &format!("{OFO_NS}state")).as_deref());
+
+        sp_iri_to_id.insert(s.clone(), sp_id.clone());
+        shared_properties.push(SharedProperty {
+            id: sp_id.clone(),
+            name: name.clone(),
+            data_type: data_type.clone(),
+            description: description.clone(),
+            synonyms: synonyms.clone(),
+            unit,
+            state,
+            locked: false,
+            provenance: prov.clone(),
+        });
+
+        // Attach rdfs:domain datatype properties directly onto matching concepts!
+        for dom_obj in get_all(s, RDFS_DOMAIN) {
+            if let Some(&c_idx) = concept_iri_to_idx.get(dom_obj.as_str()) {
+                if !concepts[c_idx].shared_property_refs.contains(&sp_id) {
+                    concepts[c_idx].shared_property_refs.push(sp_id.clone());
+                }
+                if !concepts[c_idx]
+                    .properties
+                    .iter()
+                    .any(|p| p.name.eq_ignore_ascii_case(&name))
+                {
+                    concepts[c_idx].properties.push(EntityProperty {
+                        name: name.clone(),
+                        data_type: data_type.clone(),
+                        description: description.clone(),
+                        synonyms: synonyms.clone(),
+                        shared_property_id: Some(sp_id.clone()),
+                        bindings: Vec::new(),
+                    });
+                    attached_prop_count += 1;
+                }
+            }
+        }
+    }
+
+    // Wire concept-level ofo:sharedProperty refs (from round-tripped exports)
+    for (c_idx, sp_iris) in &raw_concept_sp_iris {
+        for sp_iri in sp_iris {
+            if let Some(sp_id) = sp_iri_to_id.get(sp_iri) {
+                if !concepts[*c_idx].shared_property_refs.contains(sp_id) {
+                    concepts[*c_idx].shared_property_refs.push(sp_id.clone());
+                }
+            }
+        }
+    }
+
+    // Pass 6b: Explicit ofo:ConceptProperty (from round-tripped exports)
+    for s in &subject_order {
+        if s.starts_with("_:") || !has_type(s, &format!("{OFO_NS}ConceptProperty")) {
+            continue;
+        }
+        let name = get_lit(s, RDFS_LABEL)
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| iri_local_name(s));
+        let data_type = if let Some(explicit_dt) =
+            get_lit(s, &format!("{OFO_NS}dataType")).filter(|v| !v.trim().is_empty())
+        {
+            explicit_dt
+        } else if let Some(range_obj) = get_all(s, RDFS_RANGE).into_iter().next() {
+            let (dt, unmapped) = rdf_data_type_from_xsd(range_obj.as_str());
+            if let Some(u) = unmapped {
+                push_unique(
+                    &mut report.adjusted,
+                    format!("Mapped unsupported XSD datatype 'xsd:{u}' on property '{name}' to 'String'"),
+                );
+            }
+            dt
+        } else {
+            "String".to_string()
+        };
+        let description = get_lit(s, RDFS_COMMENT).unwrap_or_default();
+        let synonyms: Vec<String> = get_all(s, SKOS_ALT_LABEL)
+            .into_iter()
+            .map(|o| o.as_str().to_string())
+            .filter(|v| !v.trim().is_empty())
+            .collect();
+        let sp_ref = get_all(s, &format!("{OFO_NS}sharedProperty"))
+            .into_iter()
+            .find_map(|o| sp_iri_to_id.get(o.as_str()).cloned());
+
+        for dom_obj in get_all(s, RDFS_DOMAIN) {
+            if let Some(&c_idx) = concept_iri_to_idx.get(dom_obj.as_str()) {
+                concepts[c_idx].properties.push(EntityProperty {
+                    name: name.clone(),
+                    data_type: data_type.clone(),
+                    description: description.clone(),
+                    synonyms: synonyms.clone(),
+                    shared_property_id: sp_ref.clone(),
+                    bindings: Vec::new(),
+                });
+                attached_prop_count += 1;
+            }
+        }
+    }
+
+    // 7. Object Properties (owl:ObjectProperty -> semantic links[])
+    // Track inverse-only stubs so we don't emit duplicate reverse links
+    let mut inverse_targets: HashSet<String> = HashSet::new();
+    for s in &subject_order {
+        if has_type(s, OWL_OBJECT_PROP) {
+            for inv in get_all(s, OWL_INVERSE_OF) {
+                if inv.is_named_iri() {
+                    inverse_targets.insert(inv.as_str().to_string());
+                }
+            }
+        }
+    }
+
+    let mut links: Vec<OntologyLink> = Vec::new();
+    let mut used_link_ids: HashSet<String> = HashSet::new();
+    let placeholder_model_id = "model.imported_rdf".to_string();
+    let mut used_placeholder_model = false;
+
+    for s in &subject_order {
+        if s.starts_with("_:") || !has_type(s, OWL_OBJECT_PROP) {
+            continue;
+        }
+        let dom_iris: Vec<String> = get_all(s, RDFS_DOMAIN)
+            .into_iter()
+            .filter(|o| o.is_named_iri())
+            .map(|o| o.as_str().to_string())
+            .collect();
+        let rng_iris: Vec<String> = get_all(s, RDFS_RANGE)
+            .into_iter()
+            .filter(|o| o.is_named_iri())
+            .map(|o| o.as_str().to_string())
+            .collect();
+        let explicit_id = get_lit(s, &format!("{OFO_NS}id"));
+        let explicit_cid = get_lit(s, &format!("{OFO_NS}conceptId"));
+
+        // Skip pure inverse stub declarations that carry no domain/range/ofo:id
+        if dom_iris.is_empty()
+            && rng_iris.is_empty()
+            && explicit_id.is_none()
+            && inverse_targets.contains(s)
+        {
+            continue;
+        }
+
+        // Helper to resolve or auto-create a concept for a domain/range IRI
+        let ensure_concept_for_iri = |iri: &str,
+                                      c_map: &mut HashMap<String, usize>,
+                                      c_vec: &mut Vec<OntologyConcept>,
+                                      c_ids: &mut HashSet<String>,
+                                      ns_list: &mut Vec<OntologyNamespace>,
+                                      ns_ids: &mut HashSet<String>,
+                                      adj: &mut Vec<String>|
+         -> Option<String> {
+            if iri.starts_with(OWL_NS) || iri.starts_with(RDFS_NS) || iri.starts_with(XSD_NS) {
+                return None;
+            }
+            if let Some(&idx) = c_map.get(iri) {
+                return Some(c_vec[idx].id.clone());
+            }
+            let local = iri_local_name(iri);
+            let base_id = format!("concept.{}", slug(&local));
+            let mut cid = base_id.clone();
+            let mut seq = 2usize;
+            while !c_ids.insert(cid.clone()) {
+                cid = format!("{base_id}_{seq}");
+                seq += 1;
+            }
+            let ns = resolve_item_ns(iri, None, ns_list, ns_ids);
+            let idx = c_vec.len();
+            c_map.insert(iri.to_string(), idx);
+            c_vec.push(OntologyConcept {
+                id: cid.clone(),
+                name: local.clone(),
+                description: String::new(),
+                synonyms: Vec::new(),
+                namespace: ns,
+                extends: None,
+                keyless: true,
+                key_type: String::new(),
+                properties: Vec::new(),
+                shared_property_refs: Vec::new(),
+                bindings: Vec::new(),
+                state: "auto".to_string(),
+                locked: false,
+                provenance: prov.clone(),
+            });
+            if !adj.iter().any(|x| x.contains(&local)) {
+                adj.push(format!(
+                    "Created keyless concept for object property endpoint '{local}'"
+                ));
+            }
+            Some(cid)
+        };
+
+        let from_cid = dom_iris.first().and_then(|iri| {
+            ensure_concept_for_iri(
+                iri,
+                &mut concept_iri_to_idx,
+                &mut concepts,
+                &mut used_concept_ids,
+                &mut namespaces,
+                &mut ns_id_set,
+                &mut report.adjusted,
+            )
+        });
+        let to_cid = rng_iris.first().and_then(|iri| {
+            ensure_concept_for_iri(
+                iri,
+                &mut concept_iri_to_idx,
+                &mut concepts,
+                &mut used_concept_ids,
+                &mut namespaces,
+                &mut ns_id_set,
+                &mut report.adjusted,
+            )
+        });
+
+        let concept_id = explicit_cid
+            .filter(|cid| used_concept_ids.contains(cid))
+            .or_else(|| from_cid.clone())
+            .or_else(|| to_cid.clone());
+        let Some(concept_id) = concept_id else {
+            push_unique(
+                &mut report.adjusted,
+                format!(
+                    "Skipped unbound owl:ObjectProperty '{}' without rdfs:domain or rdfs:range",
+                    iri_local_name(s)
+                ),
+            );
+            continue;
+        };
+
+        let local = iri_local_name(s);
+        let base_lid = explicit_id
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| format!("link.{}", slug(&local)));
+        let mut lid = base_lid.clone();
+        let mut seq = 2usize;
+        while !used_link_ids.insert(lid.clone()) {
+            lid = format!("{base_lid}_{seq}");
+            seq += 1;
+        }
+
+        let predicate = get_lit(s, &format!("{OFO_NS}predicate"))
+            .or_else(|| get_lit(s, RDFS_LABEL))
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| Some(local.clone()));
+        let inverse_predicate = get_lit(s, &format!("{OFO_NS}inversePredicate"))
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                get_all(s, OWL_INVERSE_OF)
+                    .into_iter()
+                    .find(|o| o.is_named_iri())
+                    .map(|o| {
+                        get_lit(o.as_str(), RDFS_LABEL)
+                            .filter(|v| !v.trim().is_empty())
+                            .unwrap_or_else(|| iri_local_name(o.as_str()))
+                    })
+            });
+
+        let scope = match get_lit(s, &format!("{OFO_NS}scope")).as_deref() {
+            Some(sc @ ("cross_model" | "intra_model")) => Some(sc.to_string()),
+            _ => Some("intra_model".to_string()),
+        };
+        let join_table_free = get_lit(s, &format!("{OFO_NS}joinTableFree"))
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(true);
+        let cardinality = match get_lit(s, &format!("{OFO_NS}cardinality")).as_deref() {
+            Some(c @ ("1:1" | "1:N" | "N:1" | "M:N")) => c.to_string(),
+            _ => "1:N".to_string(),
+        };
+        let join_safety = match get_lit(s, &format!("{OFO_NS}joinSafety")).as_deref() {
+            Some(js @ ("safe_treatas" | "steward_only")) => js.to_string(),
+            _ => "steward_only".to_string(),
+        };
+        let state = normalize_state(get_lit(s, &format!("{OFO_NS}state")).as_deref());
+        let ns = resolve_item_ns(
+            s,
+            get_lit(s, &format!("{OFO_NS}namespace")),
+            &mut namespaces,
+            &mut ns_id_set,
+        );
+
+        let raw_from_m = get_lit(s, &format!("{OFO_NS}fromModel"));
+        let raw_to_m = get_lit(s, &format!("{OFO_NS}toModel"));
+        let from_model = match raw_from_m {
+            Some(m) if model_id_set.contains(&m) => m,
+            _ => {
+                used_placeholder_model = true;
+                placeholder_model_id.clone()
+            }
+        };
+        let to_model = match raw_to_m {
+            Some(m) if model_id_set.contains(&m) => m,
+            _ => {
+                used_placeholder_model = true;
+                placeholder_model_id.clone()
+            }
+        };
+        let from_table = get_lit(s, &format!("{OFO_NS}fromTable")).unwrap_or_else(|| {
+            from_cid
+                .as_deref()
+                .and_then(|cid| concepts.iter().find(|c| c.id == cid).map(|c| c.name.clone()))
+                .unwrap_or_else(|| "UnboundFrom".to_string())
+        });
+        let from_column =
+            get_lit(s, &format!("{OFO_NS}fromColumn")).unwrap_or_else(|| "Key".to_string());
+        let to_table = get_lit(s, &format!("{OFO_NS}toTable")).unwrap_or_else(|| {
+            to_cid
+                .as_deref()
+                .and_then(|cid| concepts.iter().find(|c| c.id == cid).map(|c| c.name.clone()))
+                .unwrap_or_else(|| "UnboundTo".to_string())
+        });
+        let to_column =
+            get_lit(s, &format!("{OFO_NS}toColumn")).unwrap_or_else(|| "Key".to_string());
+
+        links.push(OntologyLink {
+            id: lid,
+            concept_id,
+            namespace: ns,
+            predicate,
+            inverse_predicate,
+            from_concept_id: from_cid,
+            to_concept_id: to_cid,
+            scope,
+            join_table_free,
+            description: get_lit(s, RDFS_COMMENT).unwrap_or_default(),
+            from: ColumnRef {
+                model_id: from_model,
+                table: from_table,
+                column: from_column,
+            },
+            to: ColumnRef {
+                model_id: to_model,
+                table: to_table,
+                column: to_column,
+            },
+            cardinality,
+            join_safety,
+            xref: None,
+            grain_rule: None,
+            verification: LinkVerification {
+                overlap_pct: 0.0,
+                from_unique_pct: 0.0,
+                to_unique_pct: 0.0,
+                null_key_pct: 0.0,
+                coincidence_passed: true,
+                verified_at: now.clone(),
+            },
+            state,
+            locked: false,
+            provenance: prov.clone(),
+        });
+    }
+
+    if used_placeholder_model && model_id_set.insert(placeholder_model_id.clone()) {
+        models.push(OntologyModel {
+            model_id: placeholder_model_id.clone(),
+            workspace_id: "ws-imported".to_string(),
+            workspace_name: "Imported RDF".to_string(),
+            name: "Imported_RDF_Placeholder".to_string(),
+            domain: "Imported".to_string(),
+            namespace: None,
+            status: "working".to_string(),
+            default_date_column: None,
+            schema_hash: "imported-rdf".to_string(),
+            refresh_gen: "import-1".to_string(),
+            locked: false,
+            quality: None,
+        });
+        push_unique(
+            &mut report.adjusted,
+            format!(
+                "Synthesized placeholder model '{placeholder_model_id}' for unbound imported owl:ObjectProperty links"
+            ),
+        );
+    }
+
+    // 8. Metrics (ofo:Metric)
+    let mut metrics: Vec<OntologyMetric> = Vec::new();
+    let mut used_metric_ids: HashSet<String> = HashSet::new();
+    for s in &subject_order {
+        if s.starts_with("_:") || !has_type(s, &format!("{OFO_NS}Metric")) {
+            continue;
+        }
+        let local = iri_local_name(s);
+        let name = get_lit(s, RDFS_LABEL)
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| local.clone());
+        let base_mid = get_lit(s, &format!("{OFO_NS}id"))
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| format!("metric.{}", slug(&local)));
+        let mut mid = base_mid.clone();
+        let mut seq = 2usize;
+        while !used_metric_ids.insert(mid.clone()) {
+            mid = format!("{base_mid}_{seq}");
+            seq += 1;
+        }
+        let additivity = match get_lit(s, &format!("{OFO_NS}additivity")).as_deref() {
+            Some(a @ ("additive" | "semi_additive_time" | "non_additive")) => a.to_string(),
+            _ => "additive".to_string(),
+        };
+        let blocked_ops = match additivity.as_str() {
+            "non_additive" => vec!["sum".to_string(), "driver_share".to_string()],
+            "semi_additive_time" => vec!["sum_over_time".to_string()],
+            _ => Vec::new(),
+        };
+        let synonyms: Vec<String> = get_all(s, SKOS_ALT_LABEL)
+            .into_iter()
+            .map(|o| o.as_str().to_string())
+            .filter(|v| !v.trim().is_empty())
+            .collect();
+        synonym_count += synonyms.len();
+        let owner_model_id = get_lit(s, &format!("{OFO_NS}ownerModel"))
+            .filter(|om| model_id_set.contains(om));
+        let ns = resolve_item_ns(
+            s,
+            get_lit(s, &format!("{OFO_NS}namespace")),
+            &mut namespaces,
+            &mut ns_id_set,
+        );
+        metrics.push(OntologyMetric {
+            id: mid,
+            name,
+            description: get_lit(s, RDFS_COMMENT).unwrap_or_default(),
+            synonyms,
+            namespace: ns,
+            unit: get_lit(s, &format!("{OFO_NS}unit")),
+            polarity: get_lit(s, &format!("{OFO_NS}polarity")),
+            owner_model_id,
+            owner_team: None,
+            safety: MetricSafety {
+                additivity,
+                blocked_ops,
+                detected_by: "steward".to_string(),
+            },
+            bindings: Vec::new(),
+            state: normalize_state(get_lit(s, &format!("{OFO_NS}state")).as_deref()),
+            locked: false,
+            provenance: prov.clone(),
+        });
+    }
+
+    // 9. Business Rules (ofo:BusinessRule)
+    let mut rules: Vec<OntologyRule> = Vec::new();
+    let mut used_rule_ids: HashSet<String> = HashSet::new();
+    let model_names_ci: HashSet<String> = models.iter().map(|m| m.name.to_lowercase()).collect();
+    let model_ids_ci: HashSet<String> = models.iter().map(|m| m.model_id.to_lowercase()).collect();
+    let ns_aliases_ci: HashSet<String> = namespaces
+        .iter()
+        .flat_map(|n| {
+            let mut v = vec![n.id.to_lowercase(), n.name.to_lowercase()];
+            if let Some(s) = n.id.to_lowercase().strip_prefix("ns.") {
+                v.push(s.to_string());
+            }
+            v
+        })
+        .collect();
+
+    for s in &subject_order {
+        if s.starts_with("_:") || !has_type(s, &format!("{OFO_NS}BusinessRule")) {
+            continue;
+        }
+        let local = iri_local_name(s);
+        let name = get_lit(s, RDFS_LABEL)
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| local.clone());
+        let statement = get_lit(s, &format!("{OFO_NS}statement"))
+            .or_else(|| get_lit(s, RDFS_COMMENT))
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| name.clone());
+        let base_rid = get_lit(s, &format!("{OFO_NS}id"))
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| format!("rule.{}", slug(&local)));
+        let mut rid = base_rid.clone();
+        let mut seq = 2usize;
+        while !used_rule_ids.insert(rid.clone()) {
+            rid = format!("{base_rid}_{seq}");
+            seq += 1;
+        }
+        let scope = match get_lit(s, &format!("{OFO_NS}scope")).as_deref() {
+            Some(sc @ ("global" | "namespace" | "model" | "concept" | "metric" | "link")) => {
+                sc.to_string()
+            }
+            _ => "global".to_string(),
+        };
+        let severity = match get_lit(s, &format!("{OFO_NS}severity")).as_deref() {
+            Some(sv @ ("info" | "guidance" | "must")) => sv.to_string(),
+            _ => "guidance".to_string(),
+        };
+        let ns = resolve_item_ns(
+            s,
+            get_lit(s, &format!("{OFO_NS}namespace")),
+            &mut namespaces,
+            &mut ns_id_set,
+        );
+        let raw_targets: Vec<String> = get_all(s, &format!("{OFO_NS}target"))
+            .into_iter()
+            .map(|o| o.as_str().trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let mut valid_targets = Vec::new();
+        for t in raw_targets {
+            let ok = if t.starts_with("metric.") {
+                used_metric_ids.contains(&t)
+            } else if t.starts_with("concept.") {
+                used_concept_ids.contains(&t)
+            } else if t.starts_with("link.") {
+                used_link_ids.contains(&t)
+            } else if t.starts_with("ns.") {
+                ns_id_set.contains(&t)
+            } else if scope == "namespace" && !namespaces.is_empty() {
+                ns_id_set.contains(&t) || ns_aliases_ci.contains(&t.to_lowercase())
+            } else if scope == "model" {
+                model_ids_ci.contains(&t.to_lowercase())
+                    || model_names_ci.contains(&t.to_lowercase())
+            } else if scope == "link" {
+                used_link_ids.contains(&t)
+            } else {
+                true
+            };
+            if ok {
+                valid_targets.push(t);
+            } else {
+                push_unique(
+                    &mut report.adjusted,
+                    format!("Dropped unresolved rule target '{t}' on rule '{rid}'"),
+                );
+            }
+        }
+        let tags: Vec<String> = get_all(s, &format!("{OFO_NS}tag"))
+            .into_iter()
+            .map(|o| o.as_str().to_string())
+            .filter(|v| !v.trim().is_empty())
+            .collect();
+        rules.push(OntologyRule {
+            id: rid,
+            name,
+            statement,
+            namespace: ns,
+            scope,
+            targets: valid_targets,
+            severity,
+            tags,
+            state: normalize_state(get_lit(s, &format!("{OFO_NS}state")).as_deref()),
+            locked: false,
+            provenance: prov.clone(),
+        });
+    }
+
+    // Populate report.preserved & counts
+    if !namespaces.is_empty() {
+        push_unique(
+            &mut report.preserved,
+            format!("{} namespace(s) imported", namespaces.len()),
+        );
+    }
+    if !concepts.is_empty() {
+        push_unique(
+            &mut report.preserved,
+            format!("{} class(es) imported as concepts", concepts.len()),
+        );
+    }
+    if extends_count > 0 {
+        push_unique(
+            &mut report.preserved,
+            format!("{extends_count} rdfs:subClassOf inheritance link(s) preserved"),
+        );
+    }
+    if !shared_properties.is_empty() || attached_prop_count > 0 {
+        push_unique(
+            &mut report.preserved,
+            format!(
+                "{} shared datatype property(ies) and {} concept property attachment(s) preserved",
+                shared_properties.len(),
+                attached_prop_count
+            ),
+        );
+    }
+    if !links.is_empty() {
+        push_unique(
+            &mut report.preserved,
+            format!("{} owl:ObjectProperty semantic relationship(s) preserved", links.len()),
+        );
+    }
+    if synonym_count > 0 {
+        push_unique(
+            &mut report.preserved,
+            format!("{synonym_count} skos:altLabel synonym(s) preserved"),
+        );
+    }
+    if !metrics.is_empty() {
+        push_unique(
+            &mut report.preserved,
+            format!("{} ofo:Metric definition(s) preserved", metrics.len()),
+        );
+    }
+    if !rules.is_empty() {
+        push_unique(
+            &mut report.preserved,
+            format!("{} ofo:BusinessRule definition(s) preserved", rules.len()),
+        );
+    }
+
+    report.counts = ImportCounts {
+        namespaces: namespaces.len(),
+        shared_properties: shared_properties.len(),
+        concepts: concepts.len(),
+        properties: concepts.iter().map(|c| c.properties.len()).sum(),
+        links: links.len(),
+        metrics: metrics.len(),
+        rules: rules.len(),
+        unsupported_axioms: report.unsupported.len(),
+    };
+
+    let mut ont = VirtualOntology {
+        schema_version: "1.0".to_string(),
+        version: ont_version,
+        generated_at: ont_generated_at,
+        sha256: None,
+        namespaces,
+        shared_properties,
+        models,
+        concepts,
+        metrics,
+        links,
+        rules,
+    };
+    let digest = sha256_hex(&serde_json::to_string(&ont).unwrap_or_default());
+    ont.sha256 = Some(digest);
+    let val_json = serde_json::to_value(&ont)?;
+    crate::onelake::assert_metadata_only(&val_json)?;
+
+    Ok((ont, report))
+}
+
+fn normalize_state(raw: Option<&str>) -> String {
+    match raw {
+        Some(s @ ("auto" | "certified" | "conflicted")) => s.to_string(),
+        _ => "auto".to_string(),
+    }
+}

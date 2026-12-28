@@ -3201,6 +3201,7 @@ async fn full_24_check_suite_and_speed_bars() {
         previous_version: None,
         updated_at: "2026-12-21T00:00:00Z".into(),
         promotion_source: Some("race_test".into()),
+        checkpoints: vec![],
     };
     let race_err = put_onelake_adls_json(
         &http,
@@ -8824,4 +8825,795 @@ async fn regression_live_discover_and_explain_hardening() {
         "48g: HTTP /v1/ontology/lineage includes multi-hop impact summary"
     );
     sem_sidecar_srv.abort();
+
+    // 49. Milestone 4 (v1.8.0): W3C RDF / Turtle (.ttl) & OWL RDF/XML (.owl) Export + Import
+    //     with structured Migration Report + Named OneLake Version Checkpoints!
+    use open_fabric_ontology::ontology::{export_owl_xml, export_turtle, import_rdf_ontology};
+
+    // 49a. W3C Turtle (.ttl) export + round-trip import preserves namespaces, inheritance,
+    //      shared/typed properties, semantic relationship verbs, metrics, and business rules
+    let m4_prov = Provenance {
+        source: "steward".into(),
+        updated_at: "2026-12-28T10:00:00Z".into(),
+        actor: Some("steward@contoso.com".into()),
+        decision_ref: Some("ADR-400".into()),
+    };
+    let m4_ont = VirtualOntology {
+        schema_version: "1.0".into(),
+        version: "v1.8.0-std-1".into(),
+        generated_at: "2026-12-28T10:00:00Z".into(),
+        sha256: Some("a".repeat(64)),
+        namespaces: vec![
+            OntologyNamespace {
+                id: "ns.finance".into(),
+                name: "Finance".into(),
+                description: "Corporate finance & revenue definitions".into(),
+                owner_team: Some("FP&A".into()),
+                state: "certified".into(),
+                locked: false,
+                provenance: m4_prov.clone(),
+            },
+            OntologyNamespace {
+                id: "ns.commerce".into(),
+                name: "Commerce".into(),
+                description: "Customer & order entities".into(),
+                owner_team: Some("RevOps".into()),
+                state: "certified".into(),
+                locked: false,
+                provenance: m4_prov.clone(),
+            },
+        ],
+        shared_properties: vec![
+            SharedProperty {
+                id: "prop.currency_code".into(),
+                name: "CurrencyCode".into(),
+                data_type: "String".into(),
+                description: "ISO 4217 currency code".into(),
+                synonyms: vec!["ISO Currency".into()],
+                unit: None,
+                state: "certified".into(),
+                locked: false,
+                provenance: m4_prov.clone(),
+            },
+            SharedProperty {
+                id: "prop.created_at".into(),
+                name: "CreatedAt".into(),
+                data_type: "DateTime".into(),
+                description: "UTC creation timestamp".into(),
+                synonyms: vec![],
+                unit: None,
+                state: "certified".into(),
+                locked: false,
+                provenance: m4_prov.clone(),
+            },
+        ],
+        models: vec![OntologyModel {
+            model_id: "sm-m4".into(),
+            workspace_id: "ws-m4".into(),
+            workspace_name: "M4WS".into(),
+            name: "Commerce_Finance_SM".into(),
+            domain: "Commerce".into(),
+            namespace: Some("ns.commerce".into()),
+            status: "certified".into(),
+            default_date_column: None,
+            schema_hash: "hash-m4".into(),
+            refresh_gen: "gen-1".into(),
+            locked: false,
+            quality: None,
+        }],
+        concepts: vec![
+            OntologyConcept {
+                id: "concept.party".into(),
+                name: "Party".into(),
+                description: "Legal entity or individual <base & root>".into(),
+                synonyms: vec!["Counterparty".into()],
+                namespace: Some("ns.commerce".into()),
+                extends: None,
+                keyless: true,
+                key_type: String::new(),
+                properties: vec![
+                    EntityProperty {
+                        name: "IsActive".into(),
+                        data_type: "Boolean".into(),
+                        description: "Whether the party is active".into(),
+                        synonyms: vec![],
+                        shared_property_id: None,
+                        bindings: vec![],
+                    },
+                    EntityProperty {
+                        name: "RiskScore".into(),
+                        data_type: "Int64".into(),
+                        description: "Numeric credit risk score".into(),
+                        synonyms: vec![],
+                        shared_property_id: None,
+                        bindings: vec![],
+                    },
+                ],
+                shared_property_refs: vec!["prop.created_at".into()],
+                bindings: vec![],
+                state: "certified".into(),
+                locked: false,
+                provenance: m4_prov.clone(),
+            },
+            OntologyConcept {
+                id: "concept.customer".into(),
+                name: "Customer".into(),
+                description: "Paying commercial account".into(),
+                synonyms: vec!["Client".into(), "Buyer".into()],
+                namespace: Some("ns.commerce".into()),
+                extends: Some("concept.party".into()),
+                keyless: false,
+                key_type: "Int64".into(),
+                properties: vec![EntityProperty {
+                    name: "CreditLimit".into(),
+                    data_type: "Decimal".into(),
+                    description: "Approved credit limit".into(),
+                    synonyms: vec![],
+                    shared_property_id: None,
+                    bindings: vec![],
+                }],
+                shared_property_refs: vec!["prop.currency_code".into()],
+                bindings: vec![],
+                state: "certified".into(),
+                locked: false,
+                provenance: m4_prov.clone(),
+            },
+            OntologyConcept {
+                id: "concept.order".into(),
+                name: "SalesOrder".into(),
+                description: "Booked customer order".into(),
+                synonyms: vec!["Order".into()],
+                namespace: Some("ns.finance".into()),
+                extends: None,
+                keyless: false,
+                key_type: "Int64".into(),
+                properties: vec![],
+                shared_property_refs: vec!["prop.currency_code".into()],
+                bindings: vec![],
+                state: "certified".into(),
+                locked: false,
+                provenance: m4_prov.clone(),
+            },
+        ],
+        metrics: vec![OntologyMetric {
+            id: "metric.net_revenue".into(),
+            name: "Net Revenue".into(),
+            description: "Recognized revenue net of rebates & returns".into(),
+            synonyms: vec!["Net Sales".into(), "Recognized Revenue".into()],
+            namespace: Some("ns.finance".into()),
+            unit: Some("USD".into()),
+            polarity: Some("higher_is_better".into()),
+            owner_model_id: Some("sm-m4".into()),
+            owner_team: None,
+            safety: MetricSafety {
+                additivity: "additive".into(),
+                blocked_ops: vec![],
+                detected_by: "steward".into(),
+            },
+            bindings: vec![],
+            state: "certified".into(),
+            locked: false,
+            provenance: m4_prov.clone(),
+        }],
+        links: vec![OntologyLink {
+            id: "link.customer_places_order".into(),
+            concept_id: "concept.customer".into(),
+            namespace: Some("ns.commerce".into()),
+            predicate: Some("places".into()),
+            inverse_predicate: Some("placed_by".into()),
+            from_concept_id: Some("concept.customer".into()),
+            to_concept_id: Some("concept.order".into()),
+            scope: Some("intra_model".into()),
+            join_table_free: true,
+            description: "Customer places sales order".into(),
+            from: ColumnRef {
+                model_id: "sm-m4".into(),
+                table: "DimCustomer".into(),
+                column: "CustomerId".into(),
+            },
+            to: ColumnRef {
+                model_id: "sm-m4".into(),
+                table: "FactOrders".into(),
+                column: "CustomerId".into(),
+            },
+            cardinality: "1:N".into(),
+            join_safety: "safe_treatas".into(),
+            xref: None,
+            grain_rule: None,
+            verification: sem_verif.clone(),
+            state: "certified".into(),
+            locked: false,
+            provenance: m4_prov.clone(),
+        }],
+        rules: vec![OntologyRule {
+            id: "rule.fy_july".into(),
+            name: "Fiscal Year Starts July 1".into(),
+            statement: "Report Net Revenue using July-June fiscal year & exclude intercompany <test> rows.".into(),
+            namespace: Some("ns.finance".into()),
+            scope: "metric".into(),
+            targets: vec!["metric.net_revenue".into()],
+            severity: "must".into(),
+            tags: vec!["finance".into(), "calendar".into()],
+            state: "certified".into(),
+            locked: false,
+            provenance: m4_prov.clone(),
+        }],
+    };
+    assert!(validate_ontology(&m4_ont).ok, "49a: baseline m4_ont validates cleanly");
+
+    let ttl_out = export_turtle(&m4_ont);
+    assert!(
+        ttl_out.contains("@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .")
+            && ttl_out.contains("@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .")
+            && ttl_out.contains("@prefix owl: <http://www.w3.org/2002/07/owl#> .")
+            && ttl_out.contains("@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .")
+            && ttl_out.contains("@prefix skos: <http://www.w3.org/2004/02/skos/core#> .")
+            && ttl_out.contains("@prefix ofo: <https://open-fabric-ontology.org/ns#> .")
+            && ttl_out.contains("@prefix finance: <https://open-fabric-ontology.org/ns/finance#> .")
+            && ttl_out.contains("@prefix commerce: <https://open-fabric-ontology.org/ns/commerce#> ."),
+        "49a: export_turtle emits standard W3C + ontology namespace prefixes"
+    );
+    assert!(
+        ttl_out.contains("a owl:Ontology")
+            && ttl_out.contains("a owl:Class")
+            && ttl_out.contains("rdfs:subClassOf commerce:concept_party")
+            && ttl_out.contains("ofo:keyless true")
+            && ttl_out.contains("xsd:string")
+            && ttl_out.contains("xsd:dateTime")
+            && ttl_out.contains("xsd:boolean")
+            && ttl_out.contains("xsd:integer")
+            && ttl_out.contains("xsd:decimal")
+            && ttl_out.contains("a owl:ObjectProperty")
+            && ttl_out.contains("owl:inverseOf")
+            && ttl_out.contains("ofo:predicate \"places\"")
+            && ttl_out.contains("a ofo:Metric")
+            && ttl_out.contains("a ofo:BusinessRule"),
+        "49a: export_turtle covers classes, inheritance, XSD types, links, metrics, and rules"
+    );
+
+    let (ttl_rt, ttl_rep) = import_rdf_ontology(&ttl_out, None).unwrap();
+    assert_eq!(ttl_rep.format, "turtle", "49a: auto-detected turtle format");
+    let ttl_val = validate_ontology(&ttl_rt);
+    assert!(
+        ttl_val.ok,
+        "49a: Turtle round-trip ontology must pass validate_ontology with 0 errors (got: {:?})",
+        ttl_val.errors
+    );
+    assert_eq!(ttl_rt.sha256.as_ref().map(String::len), Some(64));
+    assert_eq!(ttl_rt.namespaces.len(), 2);
+    assert_eq!(ttl_rt.shared_properties.len(), 2);
+    assert_eq!(ttl_rt.concepts.len(), 3);
+    let rt_cust = ttl_rt.concepts.iter().find(|c| c.id == "concept.customer").unwrap();
+    assert_eq!(rt_cust.extends.as_deref(), Some("concept.party"));
+    assert!(rt_cust.synonyms.contains(&"Client".to_string()));
+    assert!(rt_cust.shared_property_refs.contains(&"prop.currency_code".to_string()));
+    assert!(rt_cust.properties.iter().any(|p| p.name == "CreditLimit" && p.data_type == "Decimal"));
+    let rt_party = ttl_rt.concepts.iter().find(|c| c.id == "concept.party").unwrap();
+    assert!(rt_party.keyless, "49a: keyless flag round-trips cleanly");
+    assert_eq!(ttl_rt.links.len(), 1);
+    assert_eq!(ttl_rt.links[0].predicate.as_deref(), Some("places"));
+    assert_eq!(ttl_rt.links[0].inverse_predicate.as_deref(), Some("placed_by"));
+    assert_eq!(ttl_rt.links[0].from_concept_id.as_deref(), Some("concept.customer"));
+    assert_eq!(ttl_rt.links[0].to_concept_id.as_deref(), Some("concept.order"));
+    assert_eq!(ttl_rt.metrics.len(), 1);
+    assert_eq!(ttl_rt.metrics[0].safety.additivity, "additive");
+    assert!(ttl_rt.metrics[0].synonyms.contains(&"Net Sales".to_string()));
+    assert_eq!(ttl_rt.rules.len(), 1);
+    assert_eq!(ttl_rt.rules[0].severity, "must");
+    assert_eq!(ttl_rt.rules[0].targets, vec!["metric.net_revenue".to_string()]);
+    assert!(ttl_rep.unsupported.is_empty());
+
+    // 49b. W3C OWL RDF/XML (.owl) export + round-trip import with XML escaping
+    let owl_out = export_owl_xml(&m4_ont);
+    assert!(
+        owl_out.starts_with("<?xml version=\"1.0\"")
+            && owl_out.contains("<rdf:RDF")
+            && owl_out.contains("</rdf:RDF>")
+            && owl_out.contains("<owl:Ontology")
+            && owl_out.contains("<owl:Class")
+            && owl_out.contains("<rdfs:subClassOf")
+            && owl_out.contains("<owl:DatatypeProperty")
+            && owl_out.contains("<owl:ObjectProperty")
+            && owl_out.contains("<owl:inverseOf")
+            && owl_out.contains("<ofo:Metric")
+            && owl_out.contains("<ofo:BusinessRule")
+            && owl_out.contains("&lt;base &amp; root&gt;")
+            && owl_out.contains("&lt;test&gt;"),
+        "49b: export_owl_xml produces well-formed XML with proper escaping"
+    );
+    let (owl_rt, owl_rep) = import_rdf_ontology(&owl_out, None).unwrap();
+    assert_eq!(owl_rep.format, "owl", "49b: auto-detected owl RDF/XML format");
+    let owl_val = validate_ontology(&owl_rt);
+    assert!(
+        owl_val.ok,
+        "49b: OWL RDF/XML round-trip ontology must pass validate_ontology with 0 errors (got: {:?})",
+        owl_val.errors
+    );
+    assert_eq!(owl_rt.namespaces.len(), 2);
+    assert_eq!(owl_rt.concepts.len(), 3);
+    let owl_party = owl_rt.concepts.iter().find(|c| c.id == "concept.party").unwrap();
+    assert_eq!(owl_party.description, "Legal entity or individual <base & root>");
+    let owl_cust = owl_rt.concepts.iter().find(|c| c.id == "concept.customer").unwrap();
+    assert_eq!(owl_cust.extends.as_deref(), Some("concept.party"));
+    assert_eq!(owl_rt.links.len(), 1);
+    assert_eq!(owl_rt.links[0].predicate.as_deref(), Some("places"));
+    assert_eq!(owl_rt.links[0].inverse_predicate.as_deref(), Some("placed_by"));
+    assert_eq!(owl_rt.metrics.len(), 1);
+    assert_eq!(owl_rt.rules.len(), 1);
+    assert!(owl_rt.rules[0].statement.contains("intercompany <test> rows"));
+
+    // 49c. External third-party Turtle with unsupported OWL/SWRL axioms & unsupported XSD type
+    let ext_ttl = r#"
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix swrl: <http://www.w3.org/2003/11/swrl#> .
+@prefix acme: <https://example.org/acme#> .
+
+<https://example.org/acme> a owl:Ontology ;
+    owl:versionInfo "2.1.0" .
+
+acme:Party a owl:Class ;
+    rdfs:label "Party"@en ;
+    owl:unionOf ( acme:Customer acme:Vendor ) .
+
+acme:Customer a owl:Class ;
+    rdfs:label "Customer" ;
+    skos:altLabel "Account" ;
+    rdfs:subClassOf acme:Party ;
+    rdfs:subClassOf [
+        a owl:Restriction ;
+        owl:onProperty acme:buys ;
+        owl:minCardinality "1"^^xsd:integer
+    ] ;
+    owl:disjointWith acme:Vendor .
+
+acme:Vendor a owl:Class ;
+    rdfs:label "Vendor" ;
+    owl:equivalentClass acme:SupplierAlias .
+
+acme:leadTime a owl:DatatypeProperty ;
+    rdfs:label "LeadTime" ;
+    rdfs:domain acme:Vendor ;
+    rdfs:range xsd:duration .
+
+acme:buys a owl:ObjectProperty ;
+    rdfs:label "buys" ;
+    rdfs:domain acme:Customer ;
+    rdfs:range acme:Vendor ;
+    owl:inverseOf acme:sellsTo .
+
+acme:sellsTo a owl:ObjectProperty ;
+    rdfs:label "sells_to" .
+
+acme:Rule1 a swrl:Imp ;
+    rdfs:label "DiscountRule" .
+"#;
+    let (ext_ttl_ont, ext_ttl_rep) = import_rdf_ontology(ext_ttl, Some("turtle")).unwrap();
+    let ext_ttl_val = validate_ontology(&ext_ttl_ont);
+    assert!(
+        ext_ttl_val.ok,
+        "49c: external Turtle with unsupported axioms must import into valid ontology (errors: {:?})",
+        ext_ttl_val.errors
+    );
+    assert!(ext_ttl_ont.namespaces.iter().any(|n| n.id == "ns.acme"));
+    let ext_cust = ext_ttl_ont.concepts.iter().find(|c| c.name == "Customer").unwrap();
+    assert!(ext_cust.keyless, "49c: unbound external RDF class defaults to keyless=true");
+    assert_eq!(ext_cust.state, "auto");
+    assert_eq!(ext_cust.extends.as_deref(), Some("concept.party"));
+    assert!(ext_cust.synonyms.contains(&"Account".to_string()));
+    let ext_vendor = ext_ttl_ont.concepts.iter().find(|c| c.name == "Vendor").unwrap();
+    assert!(
+        ext_vendor.properties.iter().any(|p| p.name == "LeadTime" && p.data_type == "String"),
+        "49c: rdfs:domain owl:DatatypeProperty attached to Vendor with xsd:duration mapped to String"
+    );
+    assert!(
+        ext_ttl_ont.shared_properties.iter().any(|sp| sp.name == "LeadTime"),
+        "49c: external owl:DatatypeProperty registered in sharedProperties[]"
+    );
+    assert_eq!(ext_ttl_ont.links.len(), 1);
+    assert_eq!(ext_ttl_ont.links[0].predicate.as_deref(), Some("buys"));
+    assert_eq!(ext_ttl_ont.links[0].inverse_predicate.as_deref(), Some("sells_to"));
+    assert!(ext_ttl_ont.links[0].join_table_free);
+    assert!(!ext_ttl_rep.preserved.is_empty());
+    assert!(
+        ext_ttl_rep.adjusted.iter().any(|a| a.contains("keyless=true"))
+            && ext_ttl_rep.adjusted.iter().any(|a| a.contains("xsd:duration")),
+        "49c: ImportReport.adjusted logs keyless conversion and XSD fallback (got: {:?})",
+        ext_ttl_rep.adjusted
+    );
+    let unsup_joined = ext_ttl_rep.unsupported.join(" | ");
+    assert!(
+        unsup_joined.contains("owl:Restriction")
+            && unsup_joined.contains("owl:unionOf")
+            && unsup_joined.contains("owl:disjointWith")
+            && unsup_joined.contains("owl:equivalentClass")
+            && unsup_joined.contains("swrl:Imp"),
+        "49c: ImportReport.unsupported accurately flags OWL/SWRL axioms (got: {:?})",
+        ext_ttl_rep.unsupported
+    );
+    assert!(ext_ttl_rep.counts.unsupported_axioms >= 5);
+
+    // 49d. External third-party OWL RDF/XML with nested Restrictions, intersectionOf, unionOf, disjointWith, and cycle guard
+    let ext_owl = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rdf:RDF
+    xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+    xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#"
+    xmlns:owl="http://www.w3.org/2002/07/owl#"
+    xmlns:xsd="http://www.w3.org/2001/XMLSchema#"
+    xmlns:erp="https://example.org/erp#">
+  <owl:Class rdf:about="https://example.org/erp#Asset">
+    <rdfs:label>Asset</rdfs:label>
+    <rdfs:subClassOf rdf:resource="https://example.org/erp#Equipment"/>
+    <owl:unionOf rdf:parseType="Collection">
+      <owl:Class rdf:about="https://example.org/erp#Equipment"/>
+      <owl:Class rdf:about="https://example.org/erp#Site"/>
+    </owl:unionOf>
+  </owl:Class>
+  <owl:Class rdf:about="https://example.org/erp#Equipment">
+    <rdfs:label>Equipment</rdfs:label>
+    <rdfs:subClassOf rdf:resource="https://example.org/erp#Asset"/>
+    <rdfs:subClassOf>
+      <owl:Restriction>
+        <owl:onProperty rdf:resource="https://example.org/erp#locatedAt"/>
+      </owl:Restriction>
+    </rdfs:subClassOf>
+    <owl:disjointWith rdf:resource="https://example.org/erp#Site"/>
+  </owl:Class>
+  <owl:Class rdf:about="https://example.org/erp#Site">
+    <rdfs:label>Site</rdfs:label>
+    <owl:intersectionOf rdf:parseType="Collection">
+      <owl:Class rdf:about="https://example.org/erp#Asset"/>
+    </owl:intersectionOf>
+  </owl:Class>
+  <owl:ObjectProperty rdf:about="https://example.org/erp#locatedAt">
+    <rdfs:label>located_at</rdfs:label>
+    <rdfs:domain rdf:resource="https://example.org/erp#Equipment"/>
+    <rdfs:range rdf:resource="https://example.org/erp#Site"/>
+  </owl:ObjectProperty>
+</rdf:RDF>"#;
+    let (ext_owl_ont, ext_owl_rep) = import_rdf_ontology(ext_owl, Some("owl")).unwrap();
+    let ext_owl_val = validate_ontology(&ext_owl_ont);
+    assert!(
+        ext_owl_val.ok,
+        "49d: external OWL RDF/XML (including cyclic subClassOf!) must import into valid ontology (errors: {:?})",
+        ext_owl_val.errors
+    );
+    let owl_unsup = ext_owl_rep.unsupported.join(" | ");
+    assert!(
+        owl_unsup.contains("owl:Restriction")
+            && owl_unsup.contains("owl:unionOf")
+            && owl_unsup.contains("owl:intersectionOf")
+            && owl_unsup.contains("owl:disjointWith"),
+        "49d: OWL RDF/XML unsupported axioms flagged accurately (got: {:?})",
+        ext_owl_rep.unsupported
+    );
+    assert!(
+        ext_owl_rep.adjusted.iter().any(|a| a.contains("cycle")),
+        "49d: cyclic rdfs:subClassOf broken safely and logged in adjusted (got: {:?})",
+        ext_owl_rep.adjusted
+    );
+
+    // 49e. Named OneLake Version Checkpoints: publish v1 ("fy26-freeze"), publish v2 ("q1-draft"),
+    //      publish v3 (unnamed preserves checkpoints), list checkpoints, rollback by checkpoint name!
+    #[derive(Default)]
+    struct MockCpAdls {
+        files: std::sync::Mutex<std::collections::HashMap<String, (Vec<u8>, String)>>,
+        etag_seq: AtomicUsize,
+    }
+    let cp_adls = Arc::new(MockCpAdls::default());
+    let cp_adls_srv = cp_adls.clone();
+    let cp_adls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cp_adls_addr = cp_adls_listener.local_addr().unwrap();
+    let cp_adls_base = format!("http://{cp_adls_addr}/WS_CP/LH_CP.Lakehouse/Files/ontology/v1");
+    let cp_adls_app = Router::new().route(
+        "/*path",
+        get({
+            let st = cp_adls_srv.clone();
+            move |Path(p): Path<String>, headers: HeaderMap| {
+                let st = st.clone();
+                async move {
+                    let key = format!("/{p}");
+                    let map = st.files.lock().unwrap();
+                    let Some((bytes, etag)) = map.get(&key) else {
+                        return StatusCode::NOT_FOUND.into_response();
+                    };
+                    if headers.get("if-none-match").and_then(|v| v.to_str().ok())
+                        == Some(etag.as_str())
+                    {
+                        return (StatusCode::NOT_MODIFIED, [("etag", etag.clone())])
+                            .into_response();
+                    }
+                    (
+                        StatusCode::OK,
+                        [
+                            ("content-type", "application/json".to_string()),
+                            ("etag", etag.clone()),
+                        ],
+                        bytes.clone(),
+                    )
+                        .into_response()
+                }
+            }
+        })
+        .put({
+            let st = cp_adls_srv.clone();
+            move |Path(p): Path<String>,
+                  Query(q): Query<std::collections::HashMap<String, String>>,
+                  headers: HeaderMap| {
+                let st = st.clone();
+                async move {
+                    let key = format!("/{p}");
+                    let mut map = st.files.lock().unwrap();
+                    if let Some(src) = headers
+                        .get("x-ms-rename-source")
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some("*")
+                            && map.contains_key(&key)
+                        {
+                            return StatusCode::PRECONDITION_FAILED.into_response();
+                        }
+                        if let Some(expected) =
+                            headers.get("if-match").and_then(|v| v.to_str().ok())
+                        {
+                            match map.get(&key) {
+                                Some((_, cur_etag)) if cur_etag == expected => {}
+                                _ => return StatusCode::PRECONDITION_FAILED.into_response(),
+                            }
+                        }
+                        let Some((bytes, _)) = map.remove(src) else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        let seq = st.etag_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        let new_etag = format!("\"cp-etag-{seq}\"");
+                        map.insert(key, (bytes, new_etag.clone()));
+                        return (StatusCode::CREATED, [("etag", new_etag)]).into_response();
+                    }
+                    if q.get("resource").map(String::as_str) == Some("file") {
+                        let seq = st.etag_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        let new_etag = format!("\"cp-etag-{seq}\"");
+                        map.insert(key, (Vec::new(), new_etag.clone()));
+                        return (StatusCode::CREATED, [("etag", new_etag)]).into_response();
+                    }
+                    StatusCode::BAD_REQUEST.into_response()
+                }
+            }
+        })
+        .patch({
+            let st = cp_adls_srv.clone();
+            move |Path(p): Path<String>,
+                  Query(q): Query<std::collections::HashMap<String, String>>,
+                  body: Bytes| {
+                let st = st.clone();
+                async move {
+                    let key = format!("/{p}");
+                    let mut map = st.files.lock().unwrap();
+                    let Some((buf, etag)) = map.get_mut(&key) else {
+                        return StatusCode::NOT_FOUND.into_response();
+                    };
+                    match q.get("action").map(String::as_str) {
+                        Some("append") => {
+                            buf.extend_from_slice(&body);
+                            StatusCode::ACCEPTED.into_response()
+                        }
+                        Some("flush") => {
+                            (StatusCode::OK, [("etag", etag.clone())]).into_response()
+                        }
+                        _ => StatusCode::BAD_REQUEST.into_response(),
+                    }
+                }
+            }
+        })
+        .delete({
+            let st = cp_adls_srv.clone();
+            move |Path(p): Path<String>| {
+                let st = st.clone();
+                async move {
+                    let key = format!("/{p}");
+                    st.files.lock().unwrap().remove(&key);
+                    StatusCode::OK.into_response()
+                }
+            }
+        }),
+    );
+    let cp_adls_handle = tokio::spawn(async move {
+        axum::serve(cp_adls_listener, cp_adls_app).await.unwrap();
+    });
+
+    let cp_sidecar_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cp_sidecar_addr = cp_sidecar_listener.local_addr().unwrap();
+    let cp_sidecar_base = format!("http://{cp_sidecar_addr}");
+    let cp_sidecar_handle = tokio::spawn({
+        let eng_clone = eng.clone();
+        async move {
+            axum::serve(cp_sidecar_listener, build_router(eng_clone))
+                .await
+                .unwrap();
+        }
+    });
+
+    let cp_pub_v1 = eng
+        .publish_ontology_with_checkpoint(
+            &cp_adls_base,
+            false,
+            Some("fy26-freeze"),
+            Some("FY26 board freeze"),
+            Some("alice@contoso.com"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cp_pub_v1["ok"], true);
+    assert_eq!(cp_pub_v1["checkpoint"]["name"], "fy26-freeze");
+    assert_eq!(cp_pub_v1["checkpoint"]["description"], "FY26 board freeze");
+    assert_eq!(cp_pub_v1["checkpoint"]["creator"], "alice@contoso.com");
+    assert_eq!(cp_pub_v1["checkpoints_count"], 1);
+    let cp_v1_ver = cp_pub_v1["version"].as_str().unwrap().to_string();
+
+    let cp_tmp = tempfile::tempdir().unwrap();
+    let cp_v2_path = cp_tmp.path().join("ont-v2.json");
+    let mut cp_ont_v2 = m4_ont.clone();
+    cp_ont_v2.version = "v1.8.0-q1-draft".into();
+    std::fs::write(
+        &cp_v2_path,
+        serde_json::to_string_pretty(&cp_ont_v2).unwrap(),
+    )
+    .unwrap();
+    let cp_auth = AuthProvider::with_static_token(sem_http.clone(), "tok-cp", "bob@contoso.com");
+    let cp_pub_v2 =
+        open_fabric_ontology::onelake::publish_validated_ontology_file_with_checkpoint(
+            &sem_http,
+            &cp_auth,
+            &cp_v2_path,
+            &cp_adls_base,
+            "bob@contoso.com",
+            true,
+            Some("q1-draft"),
+            Some("Q1 working draft"),
+            Some("bob@contoso.com"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cp_pub_v2["ok"], true);
+    assert_eq!(cp_pub_v2["checkpoint"]["name"], "q1-draft");
+    assert_eq!(cp_pub_v2["checkpoints_count"], 2);
+    let cp_v2_ver = cp_pub_v2["version"].as_str().unwrap().to_string();
+    assert_ne!(cp_v1_ver, cp_v2_ver);
+
+    // Publish v3 WITHOUT a checkpoint name -> must keep existing 2 checkpoints intact
+    let cp_v3_path = cp_tmp.path().join("ont-v3.json");
+    let mut cp_ont_v3 = m4_ont.clone();
+    cp_ont_v3.version = "v1.8.0-unnamed-v3".into();
+    std::fs::write(
+        &cp_v3_path,
+        serde_json::to_string_pretty(&cp_ont_v3).unwrap(),
+    )
+    .unwrap();
+    let cp_pub_v3 =
+        open_fabric_ontology::onelake::publish_validated_ontology_file_with_checkpoint(
+            &sem_http,
+            &cp_auth,
+            &cp_v3_path,
+            &cp_adls_base,
+            "ci-bot",
+            true,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cp_pub_v3["checkpoints_count"], 2);
+
+    // List checkpoints via RouterEngine & HTTP sidecar
+    let cp_list = eng.list_checkpoints(&cp_adls_base).await.unwrap();
+    assert_eq!(cp_list["ok"], true);
+    assert_eq!(cp_list["checkpoint_count"], 2);
+    assert_eq!(cp_list["checkpoints"][0]["name"], "fy26-freeze");
+    assert_eq!(cp_list["checkpoints"][0]["version"], cp_v1_ver);
+    assert_eq!(cp_list["checkpoints"][1]["name"], "q1-draft");
+    assert_eq!(cp_list["checkpoints"][1]["version"], cp_v2_ver);
+
+    let sidecar_cp_list: Value = sem_http
+        .post(format!("{cp_sidecar_base}/v1/ontology/checkpoints"))
+        .header("Authorization", "Bearer tok-cp")
+        .json(&json!({ "target": cp_adls_base }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sidecar_cp_list["checkpoint_count"], 2);
+
+    // Roll back by checkpoint name "fy26-freeze" -> restores v1 atomically with restored_from_checkpoint
+    let cp_rb_v1 = eng
+        .rollback_ontology(&cp_adls_base, Some("fy26-freeze"))
+        .await
+        .unwrap();
+    assert_eq!(cp_rb_v1["ok"], true);
+    assert_eq!(cp_rb_v1["current_version"], json!(cp_v1_ver));
+    assert_eq!(cp_rb_v1["restored_from_checkpoint"], json!("fy26-freeze"));
+    assert_eq!(cp_rb_v1["checkpoints_count"], 2);
+
+    // HTTP sidecar rollback by checkpoint name "q1-draft" -> restores v2 with restored_from_checkpoint
+    let sidecar_cp_rb: Value = sem_http
+        .post(format!("{cp_sidecar_base}/v1/ontology/rollback"))
+        .header("Authorization", "Bearer tok-cp")
+        .json(&json!({ "target": cp_adls_base, "to_version": "q1-draft" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sidecar_cp_rb["ok"], true);
+    assert_eq!(sidecar_cp_rb["current_version"], json!(cp_v2_ver));
+    assert_eq!(sidecar_cp_rb["restored_from_checkpoint"], json!("q1-draft"));
+
+    // HTTP sidecar POST /v1/ontology/publish with checkpoint_name & checkpoint_note
+    let sidecar_cp_pub: Value = sem_http
+        .post(format!("{cp_sidecar_base}/v1/ontology/publish"))
+        .header("Authorization", "Bearer tok-cp")
+        .json(&json!({
+            "target": cp_adls_base,
+            "refresh": false,
+            "checkpoint_name": "sidecar-tag",
+            "checkpoint_note": "Published from sidecar API"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sidecar_cp_pub["ok"], true);
+    assert_eq!(sidecar_cp_pub["checkpoint"]["name"], "sidecar-tag");
+    assert_eq!(sidecar_cp_pub["checkpoints_count"], 3);
+
+    // 49f. Backward compatibility with legacy OneLake manifests lacking `checkpoints` + invalid checkpoint name guard
+    let legacy_manifest_json = json!({
+        "schemaVersion": "1.0",
+        "currentVersion": "v1-legacy",
+        "previousVersion": "v1-older",
+        "updatedAt": "2026-10-01T00:00:00Z",
+        "promotionSource": "router_publish"
+    });
+    let parsed_legacy: OntologyPointer = serde_json::from_value(legacy_manifest_json).unwrap();
+    assert!(parsed_legacy.checkpoints.is_empty());
+    let re_ser_legacy = serde_json::to_value(&parsed_legacy).unwrap();
+    assert!(
+        re_ser_legacy.get("checkpoints").is_none(),
+        "49f: empty checkpoints omitted on serialization for 100% legacy manifest compatibility"
+    );
+    let bad_cp_err = eng
+        .publish_ontology_with_checkpoint(&cp_adls_base, false, Some("bad/checkpoint"), None, None)
+        .await;
+    assert!(
+        bad_cp_err.is_err(),
+        "49f: invalid checkpoint name containing '/' rejected cleanly"
+    );
+    cp_sidecar_handle.abort();
+    cp_adls_handle.abort();
+
+    // 49g. MCP tools freeze check: exact 7 read-only tools & mcp_tools_bytes <= 3800
+    let mcp_list_v18 = handle_rpc(
+        &eng,
+        &json!({ "jsonrpc": "2.0", "id": 490, "method": "tools/list", "params": {} }),
+    )
+    .await
+    .unwrap();
+    let mcp_tools_v18 = &mcp_list_v18["result"]["tools"];
+    let mcp_bytes_v18 = serde_json::to_string(mcp_tools_v18).unwrap().len();
+    assert_eq!(
+        mcp_tools_v18.as_array().unwrap().len(),
+        7,
+        "49g: exact 7 read-only MCP tools stay frozen"
+    );
+    assert!(
+        mcp_bytes_v18 <= 3800,
+        "49g: mcp_tools_bytes must stay <= 3800 (got: {mcp_bytes_v18})"
+    );
 }

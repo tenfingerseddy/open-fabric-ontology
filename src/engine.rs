@@ -4405,6 +4405,20 @@ impl RouterEngine {
     /// at the target OneLake store or configured `--ontology`) and atomically publish a versioned snapshot
     /// + `current.json` pointer + audit event to shared OneLake `Files/ontology/v1/`.
     pub async fn publish_ontology(&self, target: &str, refresh: bool) -> Result<Value> {
+        self.publish_ontology_with_checkpoint(target, refresh, None, None, None)
+            .await
+    }
+
+    /// Same as `publish_ontology`, with optional named OneLake checkpoint metadata
+    /// (`checkpoint_name`, `checkpoint_note`, `creator`).
+    pub async fn publish_ontology_with_checkpoint(
+        &self,
+        target: &str,
+        refresh: bool,
+        checkpoint_name: Option<&str>,
+        checkpoint_note: Option<&str>,
+        creator: Option<&str>,
+    ) -> Result<Value> {
         let t0 = Instant::now();
         let src = OntologySource::parse(target)?;
         let base_url = match src {
@@ -4447,13 +4461,16 @@ impl RouterEngine {
             );
         }
 
-        let mut receipt = onelake::publish_onelake_v1(
+        let mut receipt = onelake::publish_onelake_v1_with_checkpoint(
             self.fabric.http(),
             self.fabric.auth(),
             &base_url,
             &ont,
             Some(&gaps),
             "open-fabric-ontology",
+            checkpoint_name,
+            checkpoint_note,
+            creator,
         )
         .await?;
 
@@ -4470,6 +4487,24 @@ impl RouterEngine {
         );
         receipt["elapsed_ms"] = json!(elapsed_ms(t0));
         Ok(receipt)
+    }
+
+    /// List named OneLake version checkpoints stored in `<target>/current.json`.
+    pub async fn list_checkpoints(&self, target: &str) -> Result<Value> {
+        let t0 = Instant::now();
+        let src = OntologySource::parse(target)?;
+        let base_url = match src {
+            OntologySource::OneLakeBase { base_url } => base_url,
+            other => bail!(
+                "list_checkpoints target must be a OneLake base folder (e.g. onelake://<Workspace>/<Lakehouse>.Lakehouse/Files/ontology/v1), got '{}'",
+                other.display_label()
+            ),
+        };
+        let mut out =
+            onelake::list_onelake_checkpoints(self.fabric.http(), self.fabric.auth(), &base_url)
+                .await?;
+        out["elapsed_ms"] = json!(elapsed_ms(t0));
+        Ok(out)
     }
 
     /// Atomically roll back a shared OneLake `Files/ontology/v1/` store to `to_version`

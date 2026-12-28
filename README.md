@@ -41,7 +41,7 @@ Microsoft's **old preview Fabric Ontology experience** retires on **January 31, 
 | What matters for Semantic Models | Fabric IQ Ontology (Preview) | Hosted Fabric IQ MCP | `open-fabric-ontology` (MIT Rust) |
 |---|---|---|---|
 | **Source of truth** | Separate preview Fabric ontology item (old experience retires Jan 31, 2027) | Live Semantic Models | **Live Semantic Models directly on VertiPaq (0 extra items)** |
-| **Portable shared ontology** | Tied to Fabric preview item; RDF/Turtle export | No GitOps portable ontology | **Open MIT JSON in OneLake or Git with `plan`, `diff`, `publish`, `rollback`** |
+| **Portable shared ontology** | Tied to Fabric preview item; RDF/Turtle export | No GitOps portable ontology | **Open MIT JSON in OneLake or Git with `plan`, `diff`, `publish`, named checkpoints, `rollback`, plus W3C RDF/Turtle and OWL import + export** |
 | **AI turn efficiency** | Built-in portal / Fabric agent experiences | Serial explore + manual DAX retries | **Single-call fused `explain`, automatic batch fusion, inline `valid_values` hints** |
 | **Discovery at scale** | Manual item generation / sync | Live round-trips per session | **1 fused `INFO.VIEW.*` call per model (-75% API load) + `< 2 ms` FTS5 & Vector Spotlight** |
 | **Auth and isolation** | Fabric workspace / item permissions | Interactive user auth | **Work-account login, `az login` (isolated per `AZURE_CONFIG_DIR`), Service Principal, and OBO Bearer RLS** |
@@ -126,25 +126,31 @@ open-fabric-ontology --ontology "onelake://Finance Prod/Corp.Lakehouse/Files/ont
 6. **`ontology_resolve`:** Resolves a business term, namespace-qualified name (`finance.Revenue`), synonym, or DAX reference to its canonical metric or concept (with inherited `effectiveProperties`, `ancestors`, and matching business rules), preferring `certified` items and flagging `conflicted` terms.
 7. **`ontology_lineage`:** Returns full provenance, owning model bindings, inheritance chain, effective properties, DAX/schema hashes, additivity safety, governing business rules, and `< 2 ms` in-memory multi-hop ontology graph traversal (`target` shortest path, `max_hops` reachability, and downstream impact).
 
-## Shared Portable OneLake Ontology, GitOps, and Apache Ossie Export
+## Shared Portable OneLake Ontology, Named Checkpoints, GitOps, and W3C RDF/OWL
 
-Publish one shared, portable Virtual Ontology (`schemas/virtual-ontology.v1.schema.json`) straight into a Microsoft Fabric Lakehouse (`Files/ontology/v1/`) with Entra ID, `ETag` 304 caching, and 3-step atomic ADLS Gen2 writes:
+Publish one shared, portable Virtual Ontology (`schemas/virtual-ontology.v1.schema.json`) straight into a Microsoft Fabric Lakehouse (`Files/ontology/v1/`) with Entra ID, `ETag` 304 caching, 3-step atomic ADLS Gen2 writes, named version checkpoints, and W3C RDF/Turtle + OWL import and export:
 
 ```bash
-# Publish once to shared OneLake (preserves human-certified edits):
-open-fabric-ontology discover --publish-ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1"
+# Publish once to shared OneLake with a named checkpoint (preserves human-certified edits):
+open-fabric-ontology discover --publish-ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" --checkpoint-name "q4-close" --checkpoint-note "Certified Q4 metrics"
 
-# Instant atomic rollback to previous (or named) immutable OneLake snapshot:
-open-fabric-ontology rollback "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1"
+# List named checkpoints and roll back by checkpoint name or immutable snapshot ID:
+open-fabric-ontology checkpoints "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1"
+open-fabric-ontology rollback "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" --to-version "q4-close"
 
-# GitOps CI: validate, compute blast-radius + risk score, and publish:
+# GitOps CI: validate, compute blast-radius + risk score, and publish with a checkpoint:
 open-fabric-ontology validate ./pr-ontology.v1.json
 open-fabric-ontology plan "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" ./pr-ontology.v1.json --fail-on-breaking --max-risk 50
-open-fabric-ontology publish ./pr-ontology.v1.json "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1"
+open-fabric-ontology publish ./pr-ontology.v1.json "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" --checkpoint-name "fy27-plan"
 
-# Export stateless Apache Ossie YAML or quantized Vector Spotlight JSON:
+# Export W3C Turtle (.ttl), W3C OWL RDF/XML (.owl), Apache Ossie YAML, or Vector Spotlight JSON:
+open-fabric-ontology --ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" export --format turtle > ontology.ttl
+open-fabric-ontology --ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" export --format owl > ontology.owl
 open-fabric-ontology --ontology "onelake://My Workspace/Corp.Lakehouse/Files/ontology/v1" export --format ossie > ontology.ossie.yaml
 open-fabric-ontology export --format spotlight --model "Sales" > sales.spotlight.json
+
+# Import an existing W3C Turtle or OWL ontology with a structured preserved/adjusted/unsupported migration report:
+open-fabric-ontology import ./enterprise.ttl --out ./imported-ontology.v1.json
 ```
 
 ## Run the Automated Verification Suite

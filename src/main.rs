@@ -7,7 +7,8 @@ use open_fabric_ontology::fabric::FabricClient;
 use open_fabric_ontology::http::serve_http;
 use open_fabric_ontology::mcp::serve_stdio;
 use open_fabric_ontology::onelake::{
-    load_ontology_from_source, publish_validated_ontology_file_with_options, OntologySource,
+    list_onelake_checkpoints, load_ontology_from_source,
+    publish_validated_ontology_file_with_checkpoint, OntologySource,
 };
 use open_fabric_ontology::ontology;
 use std::path::PathBuf;
@@ -55,10 +56,16 @@ enum Cmd {
         /// (`onelake://<Workspace>/<Lakehouse>.Lakehouse/Files/ontology/v1`).
         #[arg(long = "publish-ontology")]
         publish_ontology: Option<String>,
+        /// Optional named OneLake checkpoint tag to record when publishing (used with `--publish-ontology`).
+        #[arg(long = "checkpoint-name")]
+        checkpoint_name: Option<String>,
+        /// Optional human note/description attached to the named checkpoint (used with `--checkpoint-name`).
+        #[arg(long = "checkpoint-note")]
+        checkpoint_note: Option<String>,
     },
-    /// Export the Virtual Ontology or a model Vector Spotlight index (stateless, zero raw rows).
+    /// Export the Virtual Ontology (Ossie YAML, W3C Turtle, W3C OWL RDF/XML) or a model Vector Spotlight index (stateless, zero raw rows).
     Export {
-        /// Target format: ossie (Apache Ossie YAML) or spotlight (open-fabric-ontology.spotlight.v1 JSON).
+        /// Target format: ossie (Apache Ossie YAML), turtle/ttl (W3C RDF Turtle), owl/rdf (W3C OWL RDF/XML), or spotlight (open-fabric-ontology.spotlight.v1 JSON).
         #[arg(long, default_value = "ossie")]
         format: String,
         /// Model name (required when --format spotlight).
@@ -66,6 +73,17 @@ enum Cmd {
         model: Option<String>,
         #[arg(long)]
         refresh: bool,
+    },
+    /// Import a W3C RDF/Turtle (.ttl) or OWL RDF/XML (.owl/.rdf) ontology into Open Fabric Ontology v1 JSON with a migration report.
+    Import {
+        /// Input Turtle (.ttl) or OWL RDF/XML (.owl/.rdf) file path.
+        file: PathBuf,
+        /// Optional output path to write `ontology.v1.json` (when omitted, embeds the ontology in stdout JSON).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Input RDF format: auto, turtle (alias ttl), or owl (alias rdf).
+        #[arg(long, default_value = "auto")]
+        format: String,
     },
     /// Peek at real distinct values in a live column before querying.
     Peek {
@@ -98,13 +116,18 @@ enum Cmd {
         #[arg(long, default_value_t = 5)]
         top_k: usize,
     },
-    /// Atomically roll back a shared OneLake Virtual Ontology (`Files/ontology/v1/`) to its previous or named snapshot.
+    /// Atomically roll back a shared OneLake Virtual Ontology (`Files/ontology/v1/`) to its previous snapshot, a version ID, or a named checkpoint.
     Rollback {
         /// OneLake base URI (e.g. `onelake://<Workspace>/<Lakehouse>.Lakehouse/Files/ontology/v1`).
         target: String,
-        /// Optional snapshot version to restore (defaults to `current.json`'s `previousVersion`).
+        /// Optional snapshot version ID OR named checkpoint to restore (defaults to `current.json`'s `previousVersion`).
         #[arg(long = "to-version")]
         to_version: Option<String>,
+    },
+    /// List named OneLake version checkpoints stored in `<target>/current.json`.
+    Checkpoints {
+        /// OneLake base URI (e.g. `onelake://<Workspace>/<Lakehouse>.Lakehouse/Files/ontology/v1`).
+        target: String,
     },
     /// Validate an Open Fabric Ontology JSON file, OneLake store, or HTTPS URL (CI gate; exits non-zero on errors).
     Validate {
@@ -144,6 +167,12 @@ enum Cmd {
         /// Explicitly allow modifying or removing items marked `locked: true` in the live OneLake ontology.
         #[arg(long)]
         force_locked: bool,
+        /// Optional named OneLake checkpoint tag to record for this published snapshot.
+        #[arg(long = "checkpoint-name")]
+        checkpoint_name: Option<String>,
+        /// Optional human note/description attached to the named checkpoint.
+        #[arg(long = "checkpoint-note")]
+        checkpoint_note: Option<String>,
     },
 }
 
@@ -166,19 +195,79 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if let Some(Cmd::Import { file, out, format }) = &cli.cmd {
+        let raw = std::fs::read_to_string(file)?;
+        let hint = if format.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            Some(format.as_str())
+        };
+        let (ont, report) = ontology::import_rdf_ontology(&raw, hint)?;
+        let validation = ontology::validate_ontology(&ont);
+        if let Some(out_path) = out {
+            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(out_path, serde_json::to_string_pretty(&ont)?)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": validation.ok,
+                    "out": out_path,
+                    "validation": validation,
+                    "report": report,
+                }))?
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": validation.ok,
+                    "validation": validation,
+                    "report": report,
+                    "ontology": ont,
+                }))?
+            );
+        }
+        if !validation.ok {
+            bail!(
+                "Imported ontology validation failed with {} error(s)",
+                validation.errors.len()
+            );
+        }
+        return Ok(());
+    }
+    if let Some(Cmd::Checkpoints { target }) = &cli.cmd {
+        let src = OntologySource::parse(target)?;
+        let base_url = match src {
+            OntologySource::OneLakeBase { base_url } => base_url,
+            other => bail!(
+                "checkpoints target must be a OneLake base folder (e.g. onelake://<Workspace>/<Lakehouse>.Lakehouse/Files/ontology/v1), got '{}'",
+                other.display_label()
+            ),
+        };
+        let out = list_onelake_checkpoints(&http, &auth, &base_url).await?;
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
     if let Some(Cmd::Publish {
         file,
         target,
         force_locked,
+        checkpoint_name,
+        checkpoint_note,
     }) = &cli.cmd
     {
-        let receipt = publish_validated_ontology_file_with_options(
+        let receipt = publish_validated_ontology_file_with_checkpoint(
             &http,
             &auth,
             file,
             target,
             "open-fabric-ontology-ci",
             *force_locked,
+            checkpoint_name.as_deref(),
+            checkpoint_note.as_deref(),
+            None,
         )
         .await?;
         println!("{}", serde_json::to_string_pretty(&receipt)?);
@@ -254,9 +343,19 @@ async fn main() -> Result<()> {
             refresh,
             draft_ontology,
             publish_ontology,
+            checkpoint_name,
+            checkpoint_note,
         }) => {
             if let Some(target) = publish_ontology {
-                let receipt = engine.publish_ontology(&target, refresh).await?;
+                let receipt = engine
+                    .publish_ontology_with_checkpoint(
+                        &target,
+                        refresh,
+                        checkpoint_name.as_deref(),
+                        checkpoint_note.as_deref(),
+                        None,
+                    )
+                    .await?;
                 println!("{}", serde_json::to_string_pretty(&receipt)?);
                 return Ok(());
             }
@@ -296,12 +395,27 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string(&out)?);
                 return Ok(());
             }
-            if !format.eq_ignore_ascii_case("ossie") {
-                bail!("Unsupported export format '{format}'. Supported formats: ossie, spotlight");
+            let fmt_l = format.trim().to_lowercase();
+            match fmt_l.as_str() {
+                "ossie" => {
+                    let ont = engine.current_ontology(refresh).await?;
+                    print!("{}", ontology::export_ossie_yaml(&ont));
+                    Ok(())
+                }
+                "turtle" | "ttl" => {
+                    let ont = engine.current_ontology(refresh).await?;
+                    print!("{}", ontology::export_turtle(&ont));
+                    Ok(())
+                }
+                "owl" | "rdf" => {
+                    let ont = engine.current_ontology(refresh).await?;
+                    print!("{}", ontology::export_owl_xml(&ont));
+                    Ok(())
+                }
+                _ => bail!(
+                    "Unsupported export format '{format}'. Supported formats: ossie, turtle (ttl), owl (rdf), spotlight"
+                ),
             }
-            let ont = engine.current_ontology(refresh).await?;
-            print!("{}", ontology::export_ossie_yaml(&ont));
-            Ok(())
         }
         Some(Cmd::Peek {
             model,
@@ -358,6 +472,8 @@ async fn main() -> Result<()> {
         | Some(Cmd::Validate { .. })
         | Some(Cmd::Diff { .. })
         | Some(Cmd::Plan { .. })
-        | Some(Cmd::Publish { .. }) => unreachable!(),
+        | Some(Cmd::Publish { .. })
+        | Some(Cmd::Import { .. })
+        | Some(Cmd::Checkpoints { .. }) => unreachable!(),
     }
 }

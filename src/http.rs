@@ -29,6 +29,7 @@ pub fn build_router(engine: RouterEngine) -> Router {
         .route("/v1/ontology/draft", post(http_ont_draft))
         .route("/v1/ontology/publish", post(http_ont_publish))
         .route("/v1/ontology/rollback", post(http_ont_rollback))
+        .route("/v1/ontology/checkpoints", post(http_ont_checkpoints))
         .with_state(engine)
 }
 
@@ -282,10 +283,22 @@ async fn http_ont_publish(
         .as_str()
         .or_else(|| body["base_url"].as_str())
         .unwrap_or("");
-    eng.publish_ontology(target, body["refresh"].as_bool().unwrap_or(false))
-        .await
-        .map(Json)
-        .map_err(err_resp)
+    let checkpoint_name = body["checkpoint_name"].as_str();
+    let checkpoint_note = body["checkpoint_note"]
+        .as_str()
+        .or_else(|| body["description"].as_str())
+        .or_else(|| body["note"].as_str());
+    let creator = body["creator"].as_str();
+    eng.publish_ontology_with_checkpoint(
+        target,
+        body["refresh"].as_bool().unwrap_or(false),
+        checkpoint_name,
+        checkpoint_note,
+        creator,
+    )
+    .await
+    .map(Json)
+    .map_err(err_resp)
 }
 
 async fn http_ont_rollback(
@@ -298,7 +311,27 @@ async fn http_ont_rollback(
         .as_str()
         .or_else(|| body["base_url"].as_str())
         .unwrap_or("");
-    eng.rollback_ontology(target, body["to_version"].as_str())
+    let to_version = body["to_version"]
+        .as_str()
+        .or_else(|| body["checkpoint_name"].as_str())
+        .or_else(|| body["checkpoint"].as_str());
+    eng.rollback_ontology(target, to_version)
+        .await
+        .map(Json)
+        .map_err(err_resp)
+}
+
+async fn http_ont_checkpoints(
+    State(eng): State<RouterEngine>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let eng = scoped_engine(&eng, &headers);
+    let target = body["target"]
+        .as_str()
+        .or_else(|| body["base_url"].as_str())
+        .unwrap_or("");
+    eng.list_checkpoints(target)
         .await
         .map(Json)
         .map_err(err_resp)
