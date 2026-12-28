@@ -90,6 +90,11 @@ function drawEgo(e: Engine, W: number, H: number, top: number, r: Impact | null)
 
   const cs: Conn[] = e.connections(sel), also = e.w.live ? 'also affects' : 'also moves';
   for (const m of r?.metrics ?? []) if (m !== sel && !cs.some((c) => c.id === m) && !me.from?.includes(m)) cs.push({ id: m, verb: also, back: also, filters: true });
+  /* A fact entity can have many links and many measures. Its first page always shows two of the measures too. */
+  if (e.w.live && cs.length > FIRST + 1 && !cs.slice(0, FIRST).some((c) => e.item(c.id).type === 'metric')) {
+    const lead = cs.filter((c) => e.item(c.id).type === 'metric').slice(0, 2);
+    if (lead.length) cs.splice(0, cs.length, ...cs.filter((c) => !lead.includes(c)).slice(0, FIRST - lead.length), ...lead, ...cs.filter((c) => !lead.includes(c)).slice(FIRST - lead.length));
+  }
   const toBox = (c: Conn): Box => ({ ...makeBox(e, c.id, 'con', X[2], w[2], ''), conn: c });
   const forced = !!r && r.metrics.length > 0 && cs.some((c) => amb(c.id)), many = cs.length > FIRST + 1;
   let C = cs.map(toBox), pill = '';

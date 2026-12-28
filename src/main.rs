@@ -2,7 +2,7 @@ use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use open_fabric_ontology::auth::AuthProvider;
 use open_fabric_ontology::cache::shared_cache;
-use open_fabric_ontology::engine::{RouterEngine, SingleQuerySpec};
+use open_fabric_ontology::engine::{FabricLocalAiConfig, RouterEngine, SingleQuerySpec};
 use open_fabric_ontology::fabric::FabricClient;
 use open_fabric_ontology::http::{serve_http, serve_ui};
 use open_fabric_ontology::mcp::serve_stdio;
@@ -42,6 +42,14 @@ struct Cli {
         value_name = "ADDR"
     )]
     ui: Option<String>,
+
+    /// Optional Fabric Local AI User Data Function endpoint URL (or env FABRIC_LOCAL_AI_UDF_URL).
+    #[arg(long = "fabric-ai-udf", global = true, value_name = "URL")]
+    fabric_ai_udf: Option<String>,
+
+    /// Optional Fabric Local AI Notebook queue directory with inbox/ and outbox/ (or env FABRIC_LOCAL_AI_QUEUE).
+    #[arg(long = "fabric-ai-queue", global = true, value_name = "DIR")]
+    fabric_ai_queue: Option<PathBuf>,
 
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -337,8 +345,25 @@ async fn main() -> Result<()> {
         .as_deref()
         .map(OntologySource::parse)
         .transpose()?;
+    let ai_udf_url = cli
+        .fabric_ai_udf
+        .clone()
+        .or_else(|| std::env::var("FABRIC_LOCAL_AI_UDF_URL").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let ai_queue_dir = cli.fabric_ai_queue.clone().or_else(|| {
+        std::env::var("FABRIC_LOCAL_AI_QUEUE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    });
     let engine = RouterEngine::new(fabric, cache, cli.workspace.clone())
-        .with_ontology_source(ont_source);
+        .with_ontology_source(ont_source)
+        .with_fabric_local_ai(FabricLocalAiConfig {
+            udf_url: ai_udf_url,
+            queue_dir: ai_queue_dir,
+        });
 
     match cli.cmd {
         None => {

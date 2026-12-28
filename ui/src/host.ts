@@ -1,4 +1,4 @@
-import type { ApiFigure, ApiMissingWord, ApiPath, CompareFigures, Patch, PlanResult, PublishRequest, Snapshot } from './types';
+import type { AiMatch, ApiFigure, ApiMissingWord, ApiPath, BriefRequest, BriefResult, CompareFigures, Patch, PiiResult, PlanResult, PublishRequest, Snapshot, StagedText, SuggestResult } from './types';
 
 /** Everything the app asks of the outside world. Nothing here runs a live query unless a person clicks. */
 export interface HostAdapter {
@@ -11,6 +11,10 @@ export interface HostAdapter {
   missingWord(term: string): Promise<{ count: number; missingWords?: ApiMissingWord[] }>;
   graphPath(from: string, to: string, signal?: AbortSignal): Promise<ApiPath>;
   exportTurtle(signal?: AbortSignal): Promise<string>;
+  aiSearch(query: string, limit: number, signal?: AbortSignal): Promise<{ ok: boolean; matches?: AiMatch[] }>;
+  aiBrief(req: BriefRequest, signal?: AbortSignal): Promise<BriefResult>;
+  suggestDraft(baseEtag: string, prompt: string, targetId: string, signal?: AbortSignal): Promise<SuggestResult>;
+  piiCheck(texts: StagedText[], signal?: AbortSignal): Promise<PiiResult>;
 }
 
 export class HostError extends Error {
@@ -50,6 +54,10 @@ class HttpHost implements HostAdapter {
   missingWord = (term: string) => this.post<{ count: number; missingWords?: ApiMissingWord[] }>('/v1/app/missing-word', { term });
   graphPath = (from: string, to: string, signal?: AbortSignal) => this.post<ApiPath>('/v1/app/graph-path', { from, to, max_hops: 6 }, signal);
   exportTurtle = async (signal?: AbortSignal) => (await this.send('/v1/app/export?format=turtle', { signal })).text();
+  aiSearch = (query: string, limit: number, signal?: AbortSignal) => this.post<{ ok: boolean; matches?: AiMatch[] }>('/v1/app/ai/search', { query, limit }, signal);
+  aiBrief = (req: BriefRequest, signal?: AbortSignal) => this.post<BriefResult>('/v1/app/ai/brief', req, signal);
+  suggestDraft = (base_etag: string, prompt: string, target_id: string, signal?: AbortSignal) => this.post<SuggestResult>('/v1/app/ai/suggest-draft', { base_etag, prompt, target_id }, signal);
+  piiCheck = (texts: StagedText[], signal?: AbortSignal) => this.post<PiiResult>('/v1/app/ai/pii-check', { texts }, signal);
 }
 
 export const isAbort = (e: unknown) => e instanceof DOMException && e.name === 'AbortError';

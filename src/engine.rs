@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CrossModelFilter {
@@ -162,6 +162,28 @@ pub struct PublishDraftRequest {
     pub force_locked: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct FabricLocalAiConfig {
+    pub udf_url: Option<String>,
+    pub queue_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct AiBriefRequest {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub plan_sha256: Option<String>,
+    #[serde(default)]
+    pub candidate_sha256: Option<String>,
+    #[serde(default)]
+    pub left_id: Option<String>,
+    #[serde(default)]
+    pub right_id: Option<String>,
+    #[serde(default)]
+    pub audience: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 struct StagedDraftCandidate {
     #[allow(dead_code)]
@@ -221,6 +243,7 @@ pub struct RouterEngine {
     missing_words: MissingWordStore,
     mem_checkpoints: MemCheckpointStore,
     app_scope_cache: AppScopeCache,
+    fabric_local_ai: FabricLocalAiConfig,
 }
 
 impl RouterEngine {
@@ -241,6 +264,7 @@ impl RouterEngine {
             missing_words: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             mem_checkpoints: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             app_scope_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            fabric_local_ai: FabricLocalAiConfig::default(),
         }
     }
 
@@ -251,6 +275,11 @@ impl RouterEngine {
 
     pub fn with_ontology_source(mut self, source: Option<OntologySource>) -> Self {
         self.ontology_source = source;
+        self
+    }
+
+    pub fn with_fabric_local_ai(mut self, cfg: FabricLocalAiConfig) -> Self {
+        self.fabric_local_ai = cfg;
         self
     }
 
@@ -270,6 +299,7 @@ impl RouterEngine {
             missing_words: self.missing_words.clone(),
             mem_checkpoints: self.mem_checkpoints.clone(),
             app_scope_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            fabric_local_ai: self.fabric_local_ai.clone(),
         }
     }
 
@@ -5021,12 +5051,19 @@ impl RouterEngine {
             "off" => "off",
             _ => "fabric_local",
         };
-        let udf_configured = std::env::var("OFO_UDF_URL")
+        let udf_configured = self
+            .fabric_local_ai
+            .udf_url
+            .as_deref()
             .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-        let notebook_configured = std::env::var("OFO_NOTEBOOK_URL")
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || std::env::var("OFO_UDF_URL")
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+        let notebook_configured = self.fabric_local_ai.queue_dir.is_some()
+            || std::env::var("OFO_NOTEBOOK_URL")
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
         let mcp_endpoint = format!("{}/mcp", http_base.trim_end_matches('/'));
 
         Ok(json!({
@@ -5044,6 +5081,12 @@ impl RouterEngine {
                 "udfConfigured": udf_configured,
                 "notebookConfigured": notebook_configured,
                 "externalMcpTools": 7,
+                "capabilities": {
+                    "semanticSearch": ai_mode != "off" && udf_configured,
+                    "piiCheck": true,
+                    "executiveBriefs": ai_mode != "off" && notebook_configured,
+                    "sayItSeeIt": true,
+                },
             },
             "mcp": {
                 "httpEndpoint": mcp_endpoint,
@@ -5773,6 +5816,618 @@ impl RouterEngine {
                 "Unsupported export format '{other}'. Use 'turtle' or 'owl'."
             ))),
         }
+    }
+
+    /// `POST /v1/app/ai/search`: semantic search powered by a configured Fabric User Data Function
+    /// (4s timeout, metadata-only payload, strictly grounded to active ontology IDs) with instant
+    /// automatic fallback to local FTS5 + token/slang/trigram similarity search.
+    pub async fn app_ai_search(&self, query: &str, limit: usize) -> Result<Value, AppApiError> {
+        let q = query.trim();
+        let lim = if limit == 0 { 6 } else { limit.min(25) };
+        if q.is_empty() {
+            return Ok(json!({
+                "ok": true,
+                "source": "local_spotlight",
+                "matches": [],
+            }));
+        }
+
+        let (ont, _, _, _, _) = self.load_app_state(false, false).await?;
+
+        let mut item_meta: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new();
+        let mut items_payload: Vec<Value> = Vec::new();
+        for m in &ont.metrics {
+            item_meta.insert(m.id.clone(), ("metric".to_string(), m.name.clone()));
+            items_payload.push(json!({
+                "id": m.id,
+                "kind": "metric",
+                "name": m.name,
+                "description": m.description,
+                "synonyms": m.synonyms,
+            }));
+        }
+        for c in &ont.concepts {
+            item_meta.insert(c.id.clone(), ("concept".to_string(), c.name.clone()));
+            items_payload.push(json!({
+                "id": c.id,
+                "kind": "concept",
+                "name": c.name,
+                "description": c.description,
+                "synonyms": c.synonyms,
+            }));
+        }
+        for r in &ont.rules {
+            item_meta.insert(r.id.clone(), ("rule".to_string(), r.name.clone()));
+            items_payload.push(json!({
+                "id": r.id,
+                "kind": "rule",
+                "name": r.name,
+                "description": r.statement,
+                "synonyms": r.tags,
+            }));
+        }
+        for sp in &ont.shared_properties {
+            item_meta.insert(
+                sp.id.clone(),
+                ("shared_property".to_string(), sp.name.clone()),
+            );
+            items_payload.push(json!({
+                "id": sp.id,
+                "kind": "shared_property",
+                "name": sp.name,
+                "description": sp.description,
+                "synonyms": sp.synonyms,
+            }));
+        }
+
+        if let Some(udf_url) = self
+            .fabric_local_ai
+            .udf_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let payload = json!({
+                "op": "semantic_search",
+                "query": q,
+                "limit": lim,
+                "items": items_payload,
+            });
+            if let Ok(resp) = self
+                .fabric
+                .http()
+                .post(udf_url)
+                .timeout(Duration::from_secs(4))
+                .json(&payload)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.json::<Value>().await {
+                        if let Some(arr) = body.get("matches").and_then(|v| v.as_array()) {
+                            let mut grounded: Vec<Value> = Vec::new();
+                            let mut seen: std::collections::HashSet<String> =
+                                std::collections::HashSet::new();
+                            for item in arr {
+                                let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                                    continue;
+                                };
+                                let Some((kind, name)) = item_meta.get(id) else {
+                                    continue;
+                                };
+                                if !seen.insert(id.to_string()) {
+                                    continue;
+                                }
+                                let score = item
+                                    .get("score")
+                                    .and_then(|v| v.as_f64())
+                                    .unwrap_or(0.5)
+                                    .clamp(0.0, 1.0);
+                                let reason = item
+                                    .get("reason")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("Related meaning");
+                                grounded.push(json!({
+                                    "id": id,
+                                    "kind": kind,
+                                    "name": name,
+                                    "score": (score * 100.0).round() / 100.0,
+                                    "reason": reason,
+                                }));
+                                if grounded.len() >= lim {
+                                    break;
+                                }
+                            }
+                            return Ok(json!({
+                                "ok": true,
+                                "source": "fabric_udf",
+                                "matches": grounded,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Local FTS5 + token/slang/trigram similarity fallback
+        let scope = self.app_scope_key().await;
+        let _ = self.cache.index_ontology_scoped(&scope, &ont);
+        let fts_hits = self
+            .cache
+            .search_ontology_fts_scoped(&scope, q, None, lim * 2)
+            .unwrap_or_default();
+        let fts_ids: std::collections::HashSet<String> = fts_hits
+            .iter()
+            .filter_map(|v| v.get("id").and_then(|x| x.as_str()).map(ToString::to_string))
+            .collect();
+
+        let matches = rank_local_spotlight_matches(&ont, q, &fts_ids, lim);
+        Ok(json!({
+            "ok": true,
+            "source": "local_spotlight",
+            "matches": matches,
+        }))
+    }
+
+    /// `POST /v1/app/ai/brief`: returns an audited plain-English brief for a staged change plan
+    /// (`kind: "ripple"`) or KPI conflict pair (`kind: "conflict"`). When a Fabric Local AI
+    /// Notebook queue directory is configured, checks `outbox/<key>.json`, audits it strictly with
+    /// `audit_grounded_ai_text`, and returns `source: "fabric_notebook"` if approved. When missing
+    /// from outbox, atomically writes an `inbox/<key>.json` job (`queued: true`) and immediately
+    /// returns the deterministic template so readers never wait.
+    pub async fn app_ai_brief(&self, req: AiBriefRequest) -> Result<Value, AppApiError> {
+        let (ont, _, _, _, _) = self.load_app_state(false, false).await?;
+        let kind_norm = req.kind.trim().to_lowercase();
+        let is_conflict = kind_norm == "conflict"
+            || (kind_norm.is_empty()
+                && req.left_id.is_some()
+                && req.right_id.is_some()
+                && req.plan_sha256.is_none()
+                && req.candidate_sha256.is_none());
+
+        let audience = req
+            .audience
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let (
+            resolved_kind,
+            queue_key,
+            alt_outbox_key,
+            deterministic_text,
+            allowed_names,
+            expected_counts,
+            plan_sha_out,
+        ) = if is_conflict {
+            let left_id = req
+                .left_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AppApiError::BadRequest("left_id is required for conflict briefs.".to_string())
+                })?;
+            let right_id = req
+                .right_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AppApiError::BadRequest("right_id is required for conflict briefs.".to_string())
+                })?;
+
+            let left_m = ont
+                .metrics
+                .iter()
+                .find(|m| m.id == left_id)
+                .ok_or_else(|| AppApiError::NotFound(format!("Metric '{left_id}' not found.")))?;
+            let right_m = ont
+                .metrics
+                .iter()
+                .find(|m| m.id == right_id)
+                .ok_or_else(|| AppApiError::NotFound(format!("Metric '{right_id}' not found.")))?;
+
+            let model_name_for = |m: &ontology::OntologyMetric| -> String {
+                m.owner_model_id
+                    .as_deref()
+                    .or_else(|| m.bindings.first().map(|b| b.model_id.as_str()))
+                    .and_then(|mid| ont.models.iter().find(|x| x.model_id == mid))
+                    .map(|x| x.name.clone())
+                    .unwrap_or_else(|| "a semantic model".to_string())
+            };
+            let left_model = model_name_for(left_m);
+            let right_model = model_name_for(right_m);
+
+            let mut model_set: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for b in left_m.bindings.iter().chain(right_m.bindings.iter()) {
+                model_set.insert(b.model_id.as_str());
+            }
+            let official_count = [left_m, right_m]
+                .iter()
+                .filter(|m| m.state == "certified")
+                .count();
+            let protected_count = [left_m, right_m].iter().filter(|m| m.locked).count();
+
+            let template = format!(
+                "Two metrics named {} exist across {} and {}. Pick one official metric or give each a distinct name.",
+                left_m.name, left_model, right_model
+            );
+            let mut allowed = vec![
+                left_m.id.clone(),
+                left_m.name.clone(),
+                right_m.id.clone(),
+                right_m.name.clone(),
+                left_model,
+                right_model,
+            ];
+            for ns in &ont.namespaces {
+                allowed.push(ns.id.clone());
+                allowed.push(ns.name.clone());
+            }
+            let counts = vec![
+                ("official metric".to_string(), official_count),
+                ("metric".to_string(), 2usize),
+                ("model".to_string(), model_set.len().max(1)),
+                ("protected".to_string(), protected_count),
+            ];
+            let base_key = format!(
+                "conflict_{}",
+                &sha256_hex(&format!("{left_id}|{right_id}"))[..24]
+            );
+            let key = match &audience {
+                Some(aud) => format!("{base_key}_{}", sanitize_queue_key(aud)),
+                None => base_key.clone(),
+            };
+            (
+                "conflict".to_string(),
+                key,
+                Some(base_key),
+                template,
+                allowed,
+                counts,
+                None,
+            )
+        } else {
+            let cand_sha_req = req
+                .candidate_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let plan_sha_req = req
+                .plan_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let staged = {
+                let guard = self.staged_drafts.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(csha) = cand_sha_req {
+                    guard.get(csha).cloned()
+                } else if let Some(psha) = plan_sha_req {
+                    guard.values().find(|s| s.plan_sha256 == psha).cloned()
+                } else {
+                    None
+                }
+            };
+
+            let staged = staged.ok_or_else(|| {
+                AppApiError::NotFound(
+                    "Staged draft plan not found. Run plan-draft before requesting a brief."
+                        .to_string(),
+                )
+            })?;
+
+            let (affected_ids, affected_models, protected_hits, plain_summary) =
+                ontology::summarize_plan_plain(&staged.plan, &staged.candidate_ontology);
+            let official_metrics_hit = staged
+                .candidate_ontology
+                .metrics
+                .iter()
+                .filter(|m| m.state == "certified" && affected_ids.contains(&m.id))
+                .count();
+            let total_metrics_hit = staged
+                .candidate_ontology
+                .metrics
+                .iter()
+                .filter(|m| affected_ids.contains(&m.id))
+                .count();
+
+            let mut allowed: Vec<String> = Vec::new();
+            for m in &staged.candidate_ontology.metrics {
+                allowed.push(m.id.clone());
+                allowed.push(m.name.clone());
+            }
+            for c in &staged.candidate_ontology.concepts {
+                allowed.push(c.id.clone());
+                allowed.push(c.name.clone());
+            }
+            for r in &staged.candidate_ontology.rules {
+                allowed.push(r.id.clone());
+                allowed.push(r.name.clone());
+            }
+            for l in &staged.candidate_ontology.links {
+                allowed.push(l.id.clone());
+            }
+            for ns in &staged.candidate_ontology.namespaces {
+                allowed.push(ns.id.clone());
+                allowed.push(ns.name.clone());
+            }
+            for sp in &staged.candidate_ontology.shared_properties {
+                allowed.push(sp.id.clone());
+                allowed.push(sp.name.clone());
+            }
+            for md in &staged.candidate_ontology.models {
+                allowed.push(md.model_id.clone());
+                allowed.push(md.name.clone());
+            }
+
+            let counts = vec![
+                ("official metric".to_string(), official_metrics_hit),
+                ("metric".to_string(), total_metrics_hit),
+                ("model".to_string(), affected_models.len()),
+                ("protected".to_string(), protected_hits.len()),
+            ];
+
+            let base_key = sanitize_queue_key(&staged.plan_sha256);
+            let key = match &audience {
+                Some(aud) => format!("{base_key}_{}", sanitize_queue_key(aud)),
+                None => base_key.clone(),
+            };
+
+            (
+                "ripple".to_string(),
+                key,
+                Some(base_key),
+                plain_summary,
+                allowed,
+                counts,
+                Some(staged.plan_sha256),
+            )
+        };
+
+        if let Some(queue_dir) = &self.fabric_local_ai.queue_dir {
+            let outbox_dir = queue_dir.join("outbox");
+            let primary_outbox = outbox_dir.join(format!("{queue_key}.json"));
+            let fallback_outbox = alt_outbox_key
+                .as_ref()
+                .filter(|alt| *alt != &queue_key)
+                .map(|alt| outbox_dir.join(format!("{alt}.json")));
+
+            let outbox_hit = if primary_outbox.exists() {
+                Some(primary_outbox)
+            } else {
+                fallback_outbox.filter(|p| p.exists())
+            };
+
+            if let Some(outbox_path) = outbox_hit {
+                if let Ok(raw) = std::fs::read_to_string(&outbox_path) {
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        let draft_text = val
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| val.get("brief").and_then(|v| v.as_str()))
+                            .unwrap_or("");
+                        let audit = ontology::audit_grounded_ai_text(
+                            draft_text,
+                            &allowed_names,
+                            &expected_counts,
+                        );
+                        if audit.passed {
+                            return Ok(json!({
+                                "ok": true,
+                                "source": "fabric_notebook",
+                                "suggested": true,
+                                "audited": true,
+                                "queued": false,
+                                "queue_key": queue_key,
+                                "text": draft_text.trim(),
+                                "plan_sha256": plan_sha_out,
+                            }));
+                        } else {
+                            return Ok(json!({
+                                "ok": true,
+                                "source": "template",
+                                "suggested": false,
+                                "audited": false,
+                                "queued": false,
+                                "queue_key": queue_key,
+                                "text": deterministic_text,
+                                "plan_sha256": plan_sha_out,
+                                "audit_rejected": true,
+                                "audit_reasons": audit.reasons,
+                            }));
+                        }
+                    }
+                }
+            }
+
+            // Missing from outbox: atomically enqueue job into inbox/<key>.json and return template immediately
+            let inbox_path = queue_dir.join("inbox").join(format!("{queue_key}.json"));
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let job = json!({
+                "key": queue_key,
+                "kind": resolved_kind,
+                "plan_sha256": plan_sha_out,
+                "audience": audience,
+                "template": deterministic_text,
+                "expected_counts": expected_counts,
+                "created_at": now,
+            });
+            let bytes = serde_json::to_vec_pretty(&job)
+                .map_err(|e| AppApiError::Internal(e.to_string()))?;
+            atomic_write_json_bytes(&inbox_path, &bytes)
+                .map_err(|e| AppApiError::Internal(e.to_string()))?;
+
+            return Ok(json!({
+                "ok": true,
+                "source": "template",
+                "suggested": false,
+                "audited": false,
+                "queued": true,
+                "queue_key": queue_key,
+                "text": deterministic_text,
+                "plan_sha256": plan_sha_out,
+            }));
+        }
+
+        Ok(json!({
+            "ok": true,
+            "source": "template",
+            "suggested": false,
+            "audited": false,
+            "queued": false,
+            "queue_key": queue_key,
+            "text": deterministic_text,
+            "plan_sha256": plan_sha_out,
+        }))
+    }
+
+    /// `POST /v1/app/ai/suggest-draft`: parses a plain-English steward request into grounded
+    /// `OntologyDraftPatch` items and immediately computes a validated `plan_preview` in a single
+    /// round-trip whenever one or more grounded patches were produced.
+    pub async fn app_ai_suggest_draft(
+        &self,
+        base_etag: &str,
+        prompt: &str,
+        target_id: Option<&str>,
+    ) -> Result<Value, AppApiError> {
+        let (ont, current_etag, _, _, _) = self.load_app_state(true, false).await?;
+        let req_etag = normalize_etag(base_etag);
+        if !req_etag.is_empty() && req_etag != current_etag {
+            return Err(AppApiError::PreconditionFailed {
+                message: "Someone published a newer version".to_string(),
+                current_etag,
+            });
+        }
+
+        let parsed = ontology::parse_plain_english_draft(&ont, prompt, target_id);
+        let plan_preview = if !parsed.patches.is_empty() {
+            self.plan_draft(&current_etag, parsed.patches.clone()).await?
+        } else {
+            Value::Null
+        };
+
+        Ok(json!({
+            "ok": true,
+            "source": "deterministic",
+            "summary": parsed.summary,
+            "patches": parsed.patches,
+            "unmatched": parsed.unmatched,
+            "plan_preview": plan_preview,
+        }))
+    }
+
+    /// `POST /v1/app/ai/pii-check`: scans steward text fields locally for emails, phone numbers,
+    /// SSN/TFN-like 9-digit IDs, credit-card-like 16-digit sequences, and secret/bearer tokens,
+    /// and merges optional Fabric Local AI User Data Function findings (e.g. GLiNER) when
+    /// `udf_url` is configured, with automatic fallback to deterministic checks.
+    pub async fn app_ai_pii_check(
+        &self,
+        texts: Vec<(String, String)>,
+    ) -> Result<Value, AppApiError> {
+        let mut findings = ontology::scan_sensitive_text(&texts);
+        let mut source = "deterministic";
+
+        if let Some(udf_url) = self
+            .fabric_local_ai
+            .udf_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let payload = json!({
+                "op": "pii_check",
+                "texts": texts
+                    .iter()
+                    .map(|(label, text)| json!({ "label": label, "text": text }))
+                    .collect::<Vec<_>>(),
+            });
+            if let Ok(resp) = self
+                .fabric
+                .http()
+                .post(udf_url)
+                .timeout(Duration::from_secs(4))
+                .json(&payload)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.json::<Value>().await {
+                        if let Some(arr) = body.get("findings").and_then(|v| v.as_array()) {
+                            source = "fabric_udf";
+                            let mut seen: std::collections::HashSet<(String, String, String)> =
+                                findings
+                                    .iter()
+                                    .map(|f| {
+                                        (
+                                            f.label.to_lowercase(),
+                                            f.kind.to_lowercase(),
+                                            f.snippet.to_lowercase(),
+                                        )
+                                    })
+                                    .collect();
+                            for item in arr {
+                                let label = item
+                                    .get("label")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Draft text")
+                                    .trim()
+                                    .to_string();
+                                let kind = item
+                                    .get("kind")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("sensitive")
+                                    .trim()
+                                    .to_string();
+                                let snippet = item
+                                    .get("snippet")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                if snippet.is_empty() {
+                                    continue;
+                                }
+                                let suggestion = item
+                                    .get("suggestion")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(
+                                        "Remove personal or sensitive detail before saving to shared OneLake.",
+                                    )
+                                    .to_string();
+                                let key = (
+                                    label.to_lowercase(),
+                                    kind.to_lowercase(),
+                                    snippet.to_lowercase(),
+                                );
+                                if seen.insert(key) {
+                                    findings.push(ontology::SensitiveFinding {
+                                        label,
+                                        kind,
+                                        snippet,
+                                        suggestion,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(json!({
+            "ok": true,
+            "source": source,
+            "clean": findings.is_empty(),
+            "findings": findings,
+        }))
     }
 }
 
@@ -6733,4 +7388,186 @@ fn default_inverse_predicate(pred: &str) -> String {
         "specialized_by" => "extends".to_string(),
         other => format!("inverse of {other}"),
     }
+}
+
+fn sanitize_queue_key(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+        if out.len() >= 80 {
+            break;
+        }
+    }
+    let trimmed = out.trim_end_matches('_');
+    if trimmed.is_empty() {
+        "brief".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn rank_local_spotlight_matches(
+    ont: &VirtualOntology,
+    query: &str,
+    fts_ids: &std::collections::HashSet<String>,
+    limit: usize,
+) -> Vec<Value> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+
+    let slang_hints: &[(&str, &[&str])] = &[
+        ("takings", &["sales", "revenue", "income"]),
+        ("turnover", &["sales", "revenue"]),
+        ("topline", &["sales", "revenue"]),
+        ("top line", &["sales", "revenue"]),
+        ("spend", &["cost", "expense", "opex"]),
+        ("outgoings", &["cost", "expense"]),
+        ("opex", &["cost", "expense"]),
+        ("profit", &["margin", "ebitda", "net income"]),
+        ("bottom line", &["margin", "profit", "net income"]),
+        ("client", &["customer", "account"]),
+        ("buyer", &["customer", "account"]),
+        ("sku", &["product", "item"]),
+    ];
+    let expanded_terms: Vec<&str> = slang_hints
+        .iter()
+        .find(|(k, _)| *k == q.as_str())
+        .map(|(_, hints)| hints.to_vec())
+        .unwrap_or_default();
+
+    let q_tokens = vector::tokenize(&q);
+    let score_item = |id: &str,
+                      name: &str,
+                      synonyms: &[String],
+                      desc: &str,
+                      certified: bool|
+     -> (f64, &'static str) {
+        let nl = name.to_lowercase();
+        let mut score = 0.0f64;
+        let mut reason = "Related meaning";
+
+        if fts_ids.contains(id) {
+            score += 35.0;
+            reason = "Matched indexed words";
+        }
+        if nl == q {
+            score += 100.0;
+            reason = "Exact name match";
+        } else if nl.contains(&q) || q.contains(&nl) {
+            score += 50.0;
+            reason = "Matched name";
+        }
+        for s in synonyms {
+            let sl = s.to_lowercase();
+            if sl == q {
+                score += 90.0;
+                reason = "Exact synonym match";
+            } else if sl.contains(&q) || q.contains(&sl) {
+                score += 38.0;
+                reason = "Matched synonym";
+            }
+        }
+        let hay = format!("{} {} {}", name, synonyms.join(" "), desc);
+        let hay_l = hay.to_lowercase();
+        let hay_tokens = vector::tokenize(&hay);
+        for qt in &q_tokens {
+            if hay_tokens.iter().any(|ht| ht == qt) {
+                score += 22.0;
+            } else if hay_tokens
+                .iter()
+                .any(|ht| ht.starts_with(qt) || qt.starts_with(ht))
+            {
+                score += 10.0;
+            }
+        }
+        for hint in &expanded_terms {
+            if nl.contains(hint) || hay_l.contains(hint) {
+                score += 32.0;
+                reason = "Related business meaning";
+            }
+        }
+        score += trigram_dice(&q, &nl) * 20.0;
+        if certified && score > 0.0 {
+            score += 3.0;
+        }
+        (score, reason)
+    };
+
+    let mut ranked: Vec<(f64, Value)> = Vec::new();
+    for m in &ont.metrics {
+        let (sc, reason) = score_item(&m.id, &m.name, &m.synonyms, &m.description, m.state == "certified");
+        if sc > 8.0 {
+            let norm = (sc / 100.0).clamp(0.1, 0.99);
+            ranked.push((
+                sc,
+                json!({
+                    "id": m.id,
+                    "kind": "metric",
+                    "name": m.name,
+                    "score": (norm * 100.0).round() / 100.0,
+                    "reason": reason,
+                }),
+            ));
+        }
+    }
+    for c in &ont.concepts {
+        let (sc, reason) = score_item(&c.id, &c.name, &c.synonyms, &c.description, c.state == "certified");
+        if sc > 8.0 {
+            let norm = (sc / 100.0).clamp(0.1, 0.99);
+            ranked.push((
+                sc,
+                json!({
+                    "id": c.id,
+                    "kind": "concept",
+                    "name": c.name,
+                    "score": (norm * 100.0).round() / 100.0,
+                    "reason": reason,
+                }),
+            ));
+        }
+    }
+    for r in &ont.rules {
+        let (sc, reason) = score_item(&r.id, &r.name, &r.tags, &r.statement, r.state == "certified");
+        if sc > 10.0 {
+            let norm = (sc / 100.0).clamp(0.1, 0.99);
+            ranked.push((
+                sc,
+                json!({
+                    "id": r.id,
+                    "kind": "rule",
+                    "name": r.name,
+                    "score": (norm * 100.0).round() / 100.0,
+                    "reason": reason,
+                }),
+            ));
+        }
+    }
+    for sp in &ont.shared_properties {
+        let (sc, reason) = score_item(&sp.id, &sp.name, &sp.synonyms, &sp.description, sp.state == "certified");
+        if sc > 10.0 {
+            let norm = (sc / 100.0).clamp(0.1, 0.99);
+            ranked.push((
+                sc,
+                json!({
+                    "id": sp.id,
+                    "kind": "shared_property",
+                    "name": sp.name,
+                    "score": (norm * 100.0).round() / 100.0,
+                    "reason": reason,
+                }),
+            ));
+        }
+    }
+
+    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    ranked.into_iter().take(limit).map(|(_, v)| v).collect()
 }

@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
 import { useApp } from '../app-context';
-import { plural } from '../engine';
+import { MORE, plural, type Engine } from '../engine';
+import { isAbort } from '../host';
+import { personalDetails } from '../local';
 import { sha256 } from '../sha256';
-import type { Change } from '../types';
+import type { Change, Finding, Patch, StagedText } from '../types';
 import { Icon, Strong, Suggested } from './bits';
 
 const level = (n: number) => (n < 25 ? 'low' : n < 50 ? 'medium' : 'high');
@@ -44,7 +46,7 @@ function Technical({ on }: { on: Change[] }) {
           <dt>plan_sha256</dt><dd className="mono">{plan ?? wait}{plan && <><br /><span className="bdg ok" style={{ fontFamily: "'Segoe UI',Selawik,sans-serif", marginTop: 3 }}><Icon name="ok" />Verified, matches the ticked changes</span></>}</dd>
           <dt>candidate_sha256</dt><dd className="mono">{cand ?? wait}</dd>
           <dt>OneLake path</dt><dd className="mono">{w.sourcePath}</dd>
-          <dt>Fabric Local AI</dt><dd>{s.ai ? 'UDF: idle A$0 · Notebook: on-demand only · 0 external AI egress' : 'Off. Every screen uses fixed rules and templates · 0 external AI egress'}</dd>
+          <dt>Fabric Local AI</dt><dd>{s.ai ? (live ? `UDF: ${w.source?.ai?.udfConfigured ? 'connected' : 'not set up'} · Notebook: ${w.source?.ai?.notebookConfigured ? 'on-demand only' : 'not set up'} · 0 external AI egress` : 'UDF: idle A$0 · Notebook: on-demand only · 0 external AI egress') : 'Off. Every screen uses fixed rules and templates · 0 external AI egress'}</dd>
           <dt>W3C Turtle (.ttl)</dt><dd className="muted">{live ? 'The version in use now' : 'Part of the file this draft would write'}</dd>
         </dl>
         <pre className="mono" tabIndex={0} style={live ? { maxHeight: 420, overflowY: 'auto' } : undefined}>{live ? ttl || 'Loading the file' : sampleTurtle(e)}</pre>
@@ -76,6 +78,43 @@ function Summary({ all, on }: { all: Change[]; on: Change[] }) {
   );
 }
 
+/** Every piece of free text this draft would write to shared OneLake, with the item it sits on. */
+function stagedTexts(e: Engine): (StagedText & { id?: string })[] {
+  const out: (StagedText & { id?: string })[] = [], { s, w } = e, add = (label: string, text: unknown, id?: string) => { if (typeof text === 'string' && text.trim()) out.push({ label, text: text.trim(), id }); };
+  for (const [id, d] of Object.entries(s.drafts)) {
+    add(`${e.full(id)} meaning`, d.desc, id);
+    for (const p of ((d[MORE] ?? []) as string[]).map((x) => JSON.parse(x) as Patch)) {
+      const rule = p.rule as { statement?: string } | undefined;
+      add(`${e.full(id)} rule`, rule?.statement, id); add(`${e.full(id)} other name`, p.synonym, id); add(`${e.full(id)} name`, p.name, id); add(`${e.full(id)} meaning`, p.description, id);
+      for (const x of Array.isArray(p.synonyms) ? p.synonyms : []) add(`${e.full(id)} other name`, x, id);
+    }
+  }
+  for (const c of w.compares) if (s.dec[c.key]?.v === 'rename' && !s.dec[c.key].pub) add(`New name for the ${c.b} version`, e.newName(c), c.right);
+  for (const r of s.reqs) { const d = s.dec['r_' + r.word]; if (d?.v === 'add' && !d.pub) add(`${e.full(r.to)} other name`, r.word, r.to); }
+  add('Version name', s.ckName); add('Version note', s.ckNote);
+  return out;
+}
+
+/** Looks for personal details in the waiting text. It points them out; it does not stop anyone from publishing. */
+function Sensitive() {
+  const { e, helper, go } = useApp(), staged = stagedTexts(e), key = JSON.stringify(staged.map(({ label, text }) => ({ label, text }))), [got, setGot] = useState<{ key: string; found: Finding[] }>({ key: '', found: [] });
+  useEffect(() => {
+    const texts = JSON.parse(key) as StagedText[], ctl = new AbortController(), put = (found: Finding[]) => { if (!ctl.signal.aborted) setGot({ key, found }); };
+    /* if the service cannot check, the fixed rules in the page still do */
+    const t = setTimeout(() => { if (!helper || !texts.length) put(personalDetails(texts)); else helper.piiCheck(texts, ctl.signal).then((r) => put(r.findings?.length ? r.findings : r.clean ? [] : [{ label: 'Waiting text', kind: 'other', snippet: 'something personal', suggestion: 'Read it through before saving to shared OneLake.' }]), (x) => { if (!isAbort(x)) put(personalDetails(texts)); }); }, 350);
+    return () => { clearTimeout(t); ctl.abort(); };
+  }, [key, helper]);
+  if (!staged.length) return null;
+  if (got.key !== key) return <p className="pii muted" id="pii">Checking for personal details</p>;
+  if (!got.found.length) return <p className="pii muted" id="pii"><Icon name="ok" />No personal details found</p>;
+  return (
+    <div className="rest" id="pii" role="alert">
+      <Strong>{`${plural(got.found.length, 'personal detail')} found`}</Strong>
+      <ul>{got.found.map((f, i) => { const id = staged.find((x) => x.label === f.label)?.id; return <li key={i}>{`${f.label}: `}<b className="snip">{f.snippet}</b><br />{f.suggestion}{id && <>{' '}<button className="link" onClick={() => go(id)}>Fix on Map</button></>}</li>; })}</ul>
+    </div>
+  );
+}
+
 function Save({ all, on }: { all: Change[]; on: Change[] }) {
   const { s, act, live, tickedPlan, publish, busy } = useApp(), name = s.ckName.trim(), dup = s.versions.some((h) => h.name === name), left = all.length - on.length;
   const plan = tickedPlan?.result, wait = live && on.length > 0 && !plan && !tickedPlan?.error, bad = live && on.length > 0 ? (tickedPlan?.error ?? (plan?.validation?.ok === false ? firstProblem(plan.validation.errors) || 'This draft cannot be published yet.' : '')) : '', locked = plan?.plan?.locked_violations ?? [];
@@ -87,6 +126,7 @@ function Save({ all, on }: { all: Change[]; on: Change[] }) {
       <label htmlFor="ckn">Name</label><input className="txt" id="ckn" value={s.ckName} placeholder="For example q4-board-pack" autoComplete="off" spellCheck={false} onChange={(ev) => act((x) => { x.ckName = ev.target.value; })} />
       <label htmlFor="cko">Note</label><textarea id="cko" placeholder="What changed and why" value={s.ckNote} onChange={(ev) => act((x) => { x.ckNote = ev.target.value; })} />
       {on.length > 0 && !s.ckNote && <button className="link" data-act="note" style={{ marginTop: 5 }} onClick={() => act((x) => { x.ckNote = note(); })}>{s.ai && !live ? 'Use suggested note' : 'Use list of changes'}</button>}
+      {all.length > 0 && <Sensitive />}
       <button className="btn pri" id="pubb" disabled={!on.length || !name || dup || busy || wait || !!bad || locked.length > 0} onClick={publish}>{on.length && left ? `Publish ${on.length} of ${all.length} to OneLake` : 'Publish to OneLake'}</button>
       <p className="hint" id="pubh">{hint}</p>
     </div>

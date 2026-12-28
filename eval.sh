@@ -51,10 +51,10 @@ PY
 
 # 2. Build optimized release binary and run full release HTTP/2 mock suite
 cargo build --release --quiet
-TEST_OUT="$(cargo test --release --test router_suite -- --nocapture 2>&1)" || { echo "$TEST_OUT" >&2; exit 1; }
+TEST_OUT="$(cargo test --release --test router_suite -- --test-threads=1 --nocapture 2>&1)" || { echo "$TEST_OUT" >&2; exit 1; }
 echo "$TEST_OUT" | tail -n 10
 
-METRICS_LINE="$(echo "$TEST_OUT" | grep '^SUITE_METRICS=' | tail -n 1 | sed 's/^SUITE_METRICS=//')"
+METRICS_LINE="$(echo "$TEST_OUT" | grep -o 'SUITE_METRICS={.*}' | tail -n 1 | sed 's/^SUITE_METRICS=//')"
 if [[ -z "$METRICS_LINE" ]]; then
   echo "eval: missing SUITE_METRICS output from router_suite" >&2
   exit 1

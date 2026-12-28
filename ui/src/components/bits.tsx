@@ -27,4 +27,5 @@ export function Badge({ id }: { id: string }) {
   return <span className="bdg plain">{`Use ${e.officialArea(id)} version`}</span>;
 }
 export const Suggested = () => <span className="bdg sug">Suggested</span>;
+export const Queued = () => <span className="muted queued">Draft queued in Fabric Local AI; template shown now.</span>;
 export const Strong = ({ children }: { children: ReactNode }) => <b style={{ fontWeight: 600 }}>{children}</b>;

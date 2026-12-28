@@ -33,7 +33,7 @@ export interface ApiCheckpoint { name: string; version?: string; sha256?: string
 export interface Snapshot {
   etag: string; version?: string; source?: string; sourcePath?: string | null; workspace?: string; ontology?: Ontology;
   conflicts?: ApiConflict[]; missingWords?: ApiMissingWord[]; checkpoints?: ApiCheckpoint[];
-  ai?: { mode?: string; udfConfigured?: boolean; notebookConfigured?: boolean; externalMcpTools?: number };
+  ai?: { mode?: string; udfConfigured?: boolean; notebookConfigured?: boolean; externalMcpTools?: number; capabilities?: { semanticSearch?: boolean; piiCheck?: boolean; executiveBriefs?: boolean; sayItSeeIt?: boolean } };
   mcp?: { httpEndpoint?: string | null; tools?: string[] };
 }
 export type Patch = { op: string } & Record<string, unknown>;
@@ -54,6 +54,17 @@ export interface ApiPath {
   edges?: { from: string; to: string; predicate?: string; inverse_predicate?: string; can_filter_cross_model?: boolean; description?: string }[];
 }
 
+/* ---------- Fabric Local AI: it suggests, the reviewed plan decides ---------- */
+export interface AiMatch { id: string; kind?: string; name?: string; score?: number; reason?: string }
+export interface BriefRequest { kind: 'ripple' | 'conflict'; plan_sha256?: string; candidate_sha256?: string; left_id?: string; right_id?: string; audience?: string }
+export interface BriefResult { ok: boolean; source?: string; suggested?: boolean; audited?: boolean; queued?: boolean; text?: string; plan_sha256?: string | null }
+export interface SuggestResult { ok: boolean; source?: string; summary?: string; patches?: Patch[]; unmatched?: string[]; plan_preview?: PlanResult | null }
+export interface StagedText { label: string; text: string }
+export interface Finding { label: string; kind: string; snippet: string; suggestion: string }
+export interface PiiResult { ok: boolean; source?: string; clean: boolean; findings?: Finding[] }
+/** A sentence turned into edits: values for the sentence builder, plus patches it has no box for. */
+export interface Drafted { items: Record<string, { set: Record<string, Value>; more: Patch[] }>; unmatched: string[] }
+
 /* ---------- what the screens draw (same shape for sample and real workspaces) ---------- */
 export type Value = string | string[];
 export interface Slot {
@@ -64,7 +75,7 @@ export interface Slot {
 }
 export type ItemType = 'term' | 'metric' | 'model' | 'area';
 export type Status = 'ok' | 'rev' | 'auto' | 'old';
-export interface Rule { when: string; text: string; from?: string }
+export interface Rule { when: string; text: string; from?: string; draft?: boolean }
 export interface Item {
   id: string; name: string; type: ItemType; area: string; status: Status; models: string[];
   desc: string; short: string; syn: string[]; who: string; keeper: string;
@@ -108,6 +119,8 @@ export interface State {
   tick: Record<string, boolean>; team: string[]; teamDone: string[];
   dec: Record<string, Decision>; undo: { key: string; text: string } | null; names: Record<string, string>;
   live: Record<string, Figure>; fig: PairFigure | null; cite: string | null; cmp: string; review: string | null;
+  /** What came of the last "Describe a change" on this item. */
+  said: { id: string; state: 'wait' | 'drafted' | 'none'; text: string; unmatched: string[] } | null;
   reqs: Request[]; versions: Version[]; tech: boolean; restore: number | null; ckName: string; ckNote: string;
 }
 export interface Impact { hit: Set<string>; metrics: string[]; models: string[]; locked: string[]; summary?: string }

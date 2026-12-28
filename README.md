@@ -119,10 +119,10 @@ Open the built-in business-user web app straight from the single binary (or depl
 open-fabric-ontology --workspace "Finance Prod" --ontology "onelake://Finance Prod/Corp.Lakehouse/Files/ontology/v1" --ui
 ```
 
-- **Map + live Ripple:** Search official metrics, follow plain-English semantic paths across models, and edit definitions in plain English to see affected metrics and models light up amber before publishing.
+- **Map + live Ripple + Say it, see it:** Auto-drafts star-schema business terms and readable relationship paths across live Semantic Models (including hidden-column fact tables and `Key Measures`), lets stewards edit definitions in plain English or type a rule sentence to preview amber Ripple impact before publishing.
 - **To decide (Two Versions of the Truth):** Compare conflicting team definitions side by side, check live viewer-scoped figures on click (zero DAX queries on open), review quiet formula drift, and approve missing search synonyms in one click.
-- **Exact Publish & Go back:** Review every change individually, save named OneLake checkpoints with optimistic concurrency protection (`412` on concurrent edits), and restore previous versions anytime.
-- **Zero external cloud AI required:** Works 100% deterministically with AI off, supports optional in-tenant **Fabric Local AI** (Python UDF + on-demand Notebook), and lets external agents (Claude, Copilot Studio, Cursor, VS Code) connect through the 7 read-only MCP tools.
+- **Exact Publish, Personal Details Check & Go back:** Automatically scans staged text for accidental emails, phone numbers, or tokens before saving to shared OneLake, publishes reviewed drafts with optimistic concurrency protection (`412` on concurrent edits) and named checkpoints, and restores previous versions anytime.
+- **Strictly Fabric Local AI / Off + external MCP:** Works 100% deterministically with AI off. Optionally plug in 100% in-tenant **Fabric Local AI** (`--fabric-ai-udf` Published Python 3.11 UDF for semantic search and PII checks + `--fabric-ai-queue` on-demand Fabric Notebook worker with deterministic proof-grounding audit; see [`fabric-app/README.md`](fabric-app/README.md)), while external agents (Claude, Copilot Studio, Cursor, VS Code) connect through the 7 read-only MCP tools. Zero Azure AI or external cloud AI required.
 
 ## 7 Read-Only MCP Tools
 

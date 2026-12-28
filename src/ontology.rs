@@ -9926,3 +9926,1027 @@ pub fn sample_app_ontology() -> VirtualOntology {
     ont.sha256 = Some(digest);
     ont
 }
+
+// ============================================================================
+// Phase 2 Deterministic AI Guardrails: PII Scanner, Brief Auditor, Draft Parser
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SensitiveFinding {
+    pub label: String,
+    pub kind: String,
+    pub snippet: String,
+    pub suggestion: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefAuditResult {
+    pub passed: bool,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestedDraftResult {
+    pub summary: String,
+    pub patches: Vec<OntologyDraftPatch>,
+    pub unmatched: Vec<String>,
+}
+
+fn spans_overlap(spans: &[(usize, usize)], start: usize, end: usize) -> bool {
+    spans.iter().any(|&(s, e)| start < e && s < end)
+}
+
+fn is_email_local_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+}
+
+fn is_email_domain_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+}
+
+fn truncate_snippet(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Fast, zero-regex-crate pure-Rust scanner detecting emails, phone numbers,
+/// SSN/TFN-like 9-digit IDs, credit-card-like 16-digit sequences, and secret/bearer tokens.
+pub fn scan_sensitive_text(texts: &[(String, String)]) -> Vec<SensitiveFinding> {
+    let mut findings: Vec<SensitiveFinding> = Vec::new();
+    let mut seen_keys: HashSet<(String, String, String)> = HashSet::new();
+
+    let mut push_finding = |label: &str, kind: &str, raw_snippet: &str, suggestion: &str| {
+        let snippet = truncate_snippet(raw_snippet.trim(), 64);
+        if snippet.is_empty() {
+            return;
+        }
+        let dedup_key = (
+            label.to_lowercase(),
+            kind.to_lowercase(),
+            snippet.to_lowercase(),
+        );
+        if seen_keys.insert(dedup_key) {
+            findings.push(SensitiveFinding {
+                label: label.to_string(),
+                kind: kind.to_string(),
+                snippet,
+                suggestion: suggestion.to_string(),
+            });
+        }
+    };
+
+    for (label, text) in texts {
+        let bytes = text.as_bytes();
+        let n = bytes.len();
+        let mut claimed: Vec<(usize, usize)> = Vec::new();
+
+        // 1. Secret / bearer tokens: "Bearer <tok>", "eyJ...", "sk-...", "ghp_...", "glpat-...", "xoxb-...", "AIza..."
+        let mut i = 0usize;
+        while i < n {
+            // Case-insensitive "bearer "
+            if i + 7 <= n
+                && text.is_char_boundary(i)
+                && text.is_char_boundary(i + 7)
+                && text[i..i + 7].eq_ignore_ascii_case("bearer ")
+                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            {
+                let mut tok_start = i + 7;
+                while tok_start < n && bytes[tok_start] == b' ' {
+                    tok_start += 1;
+                }
+                let mut tok_end = tok_start;
+                while tok_end < n && is_token_byte(bytes[tok_end]) {
+                    tok_end += 1;
+                }
+                let tok_len = tok_end.saturating_sub(tok_start);
+                if tok_len >= 10 {
+                    let snippet = &text[i..tok_end];
+                    claimed.push((i, tok_end));
+                    push_finding(
+                        label,
+                        "secret",
+                        snippet,
+                        "Remove secret or access token before saving to shared OneLake.",
+                    );
+                    i = tok_end;
+                    continue;
+                }
+            }
+
+            // Prefix-based secrets at token boundary
+            let at_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if at_boundary && text.is_char_boundary(i) {
+                let rem = &text[i..];
+                let jwt_match = rem.starts_with("eyJ");
+                let key_prefix = rem.starts_with("sk-")
+                    || rem.starts_with("sk_live_")
+                    || rem.starts_with("sk_test_")
+                    || rem.starts_with("ghp_")
+                    || rem.starts_with("glpat-")
+                    || rem.starts_with("xoxb-")
+                    || rem.starts_with("AIza");
+                if jwt_match || key_prefix {
+                    let mut end = i;
+                    while end < n && is_token_byte(bytes[end]) {
+                        end += 1;
+                    }
+                    let slice = &text[i..end];
+                    let valid = if jwt_match {
+                        slice.len() >= 16 && slice.contains('.')
+                    } else {
+                        slice.len() >= 12
+                    };
+                    if valid && !spans_overlap(&claimed, i, end) {
+                        claimed.push((i, end));
+                        push_finding(
+                            label,
+                            "secret",
+                            slice,
+                            "Remove secret or access token before saving to shared OneLake.",
+                        );
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        // 2. Email addresses: local@domain.tld
+        for at in 0..n {
+            if bytes[at] != b'@' {
+                continue;
+            }
+            let mut left = at;
+            while left > 0 && is_email_local_byte(bytes[left - 1]) {
+                left -= 1;
+            }
+            let mut right = at + 1;
+            while right < n && is_email_domain_byte(bytes[right]) {
+                right += 1;
+            }
+            while left < at && bytes[left] == b'.' {
+                left += 1;
+            }
+            while right > at + 1 && matches!(bytes[right - 1], b'.' | b'-') {
+                right -= 1;
+            }
+            if left == at || right <= at + 3 || spans_overlap(&claimed, left, right) {
+                continue;
+            }
+            let domain = &text[at + 1..right];
+            if let Some(dot_pos) = domain.rfind('.') {
+                let tld = &domain[dot_pos + 1..];
+                let host = &domain[..dot_pos];
+                if !host.is_empty()
+                    && !host.starts_with('.')
+                    && !host.contains("..")
+                    && tld.len() >= 2
+                    && tld.len() <= 16
+                    && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                {
+                    claimed.push((left, right));
+                    push_finding(
+                        label,
+                        "email",
+                        &text[left..right],
+                        "Remove personal email before saving to shared OneLake.",
+                    );
+                }
+            }
+        }
+
+        // 3. Numeric personal identifiers: credit cards (16 digits), phone numbers, SSN/TFN (9 digits)
+        let mut pos = 0usize;
+        while pos < n {
+            let b = bytes[pos];
+            let starts_num = b.is_ascii_digit()
+                || (b == b'+' && pos + 1 < n && bytes[pos + 1].is_ascii_digit())
+                || (b == b'(' && pos + 1 < n && bytes[pos + 1].is_ascii_digit());
+            if !starts_num {
+                pos += 1;
+                continue;
+            }
+            // Skip if directly preceded by alphanumeric, currency, or dot (avoid hex hashes / decimals / amounts)
+            if pos > 0 {
+                let prev = bytes[pos - 1];
+                if prev.is_ascii_alphanumeric() || matches!(prev, b'$' | b'.' | b',' | b'_') {
+                    pos += 1;
+                    continue;
+                }
+            }
+
+            let mut end = pos;
+            let mut digits = 0usize;
+            let mut has_plus = b == b'+';
+            let mut has_parens = false;
+            let mut has_sep = false;
+            let mut open_paren = false;
+            let mut last_was_sep = false;
+
+            while end < n {
+                let c = bytes[end];
+                if c.is_ascii_digit() {
+                    digits += 1;
+                    last_was_sep = false;
+                    end += 1;
+                } else if c == b'+' && end == pos {
+                    has_plus = true;
+                    last_was_sep = true;
+                    end += 1;
+                } else if c == b'(' && !open_paren && digits <= 3 {
+                    open_paren = true;
+                    has_parens = true;
+                    last_was_sep = true;
+                    end += 1;
+                } else if c == b')' && open_paren {
+                    open_paren = false;
+                    has_sep = true;
+                    last_was_sep = false;
+                    end += 1;
+                } else if matches!(c, b'-' | b' ' | b'.') && !last_was_sep {
+                    // Only continue if followed by digit or '('
+                    if end + 1 < n && (bytes[end + 1].is_ascii_digit() || bytes[end + 1] == b'(') {
+                        has_sep = true;
+                        last_was_sep = true;
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            // Trim trailing separators
+            while end > pos && matches!(bytes[end - 1], b'-' | b' ' | b'.' | b'(') {
+                end -= 1;
+            }
+            // Reject if immediately followed by alphanumeric (e.g. hex hash or product code)
+            if end < n && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                pos = end.max(pos + 1);
+                continue;
+            }
+            if spans_overlap(&claimed, pos, end) || digits < 8 {
+                pos = end.max(pos + 1);
+                continue;
+            }
+
+            let candidate = &text[pos..end];
+            // Check 16-digit credit card sequence (no '+' or parens, only digits/space/hyphen)
+            if digits == 16
+                && !has_plus
+                && !has_parens
+                && !candidate.contains('.')
+            {
+                claimed.push((pos, end));
+                push_finding(
+                    label,
+                    "credit_card",
+                    candidate,
+                    "Remove payment card number before saving to shared OneLake.",
+                );
+                pos = end;
+                continue;
+            }
+
+            // Check phone number:
+            // - international (+...) with 8..=15 digits
+            // - parenthesized area code ((02) 9123 4567) with 8..=15 digits
+            // - separated 10..=15 digit phone (e.g. 0412 345 678, 555-234-5678)
+            // - bare 10-digit leading-zero phone (e.g. 0412345678)
+            let is_phone = (has_plus && (8..=15).contains(&digits))
+                || (has_parens && (8..=15).contains(&digits))
+                || (has_sep && (10..=15).contains(&digits))
+                || (!has_sep && digits == 10 && candidate.starts_with('0'));
+
+            if is_phone {
+                claimed.push((pos, end));
+                push_finding(
+                    label,
+                    "phone",
+                    candidate,
+                    "Remove personal phone number before saving to shared OneLake.",
+                );
+                pos = end;
+                continue;
+            }
+
+            // Check 9-digit SSN / TFN-like ID (only digits, space, or hyphen)
+            if digits == 9 && !has_plus && !has_parens && !candidate.contains('.') {
+                claimed.push((pos, end));
+                push_finding(
+                    label,
+                    "tax_or_ssn_id",
+                    candidate,
+                    "Remove personal tax or national ID number before saving to shared OneLake.",
+                );
+                pos = end;
+                continue;
+            }
+
+            pos = end.max(pos + 1);
+        }
+    }
+
+    findings
+}
+
+fn tokenize_audit_words(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn normalize_count_key(raw: &str) -> &'static str {
+    match raw.trim().to_lowercase().replace('_', " ").as_str() {
+        "official metric" | "official metrics" => "official metric",
+        "metric" | "metrics" => "metric",
+        "model" | "models" | "semantic model" | "semantic models" => "model",
+        "protected" | "protected hit" | "protected hits" | "protected item" | "protected items" => {
+            "protected"
+        }
+        _ => "",
+    }
+}
+
+/// Deterministic proof-grounding auditor for AI-generated plain-English briefs.
+/// Verifies non-empty plain English, zero markdown fences, zero em/en dashes,
+/// zero banned jargon or secrets, valid ontology identifiers, and exact match on
+/// any explicitly mentioned counts for official metrics, metrics, models, or protected items.
+pub fn audit_grounded_ai_text(
+    text: &str,
+    allowed_names: &[String],
+    expected_counts: &[(String, usize)],
+) -> BriefAuditResult {
+    let mut reasons: Vec<String> = Vec::new();
+    let trimmed = text.trim();
+
+    if trimmed.is_empty() {
+        reasons.push("Brief text is empty.".to_string());
+        return BriefAuditResult {
+            passed: false,
+            reasons,
+        };
+    }
+
+    if trimmed.chars().count() > 1200 {
+        reasons.push("Brief exceeds maximum plain-English length (1200 chars).".to_string());
+    }
+
+    if trimmed.contains('\u{2014}') || trimmed.contains('\u{2013}') {
+        reasons.push("Brief contains disallowed em or en dash.".to_string());
+    }
+
+    if trimmed.contains("```") {
+        reasons.push("Brief contains a markdown code fence.".to_string());
+    }
+
+    // Zero secrets or personal details in briefs
+    let pii = scan_sensitive_text(&[("brief".to_string(), trimmed.to_string())]);
+    if !pii.is_empty() {
+        reasons.push(format!(
+            "Brief contains sensitive text ({}).",
+            pii[0].kind
+        ));
+    }
+
+    // Zero banned jargon / non-Fabric-local terms
+    let lower = trimmed.to_lowercase();
+    let tokens = tokenize_audit_words(trimmed);
+    let banned_single = ["dax", "sparql", "tmdl", "xmla", "foundry"];
+    for bad in banned_single {
+        if tokens.iter().any(|t| t == bad) {
+            reasons.push(format!("Brief contains disallowed jargon '{bad}'."));
+        }
+    }
+    let banned_phrases = ["rdf/xml", "json-ld", "azure ai", "azure_ai"];
+    for phrase in banned_phrases {
+        if lower.contains(phrase) {
+            reasons.push(format!("Brief contains disallowed term '{phrase}'."));
+        }
+    }
+
+    // Check explicit ontology IDs (metric.*, concept.*, rule.*, link.*, ns.*, prop.*) against allowed_names
+    let allowed_ci: HashSet<String> = allowed_names
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !allowed_ci.is_empty() {
+        for raw_word in trimmed.split_whitespace() {
+            let cleaned = raw_word
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '-')
+                .to_lowercase();
+            let is_ont_id = cleaned.starts_with("metric.")
+                || cleaned.starts_with("concept.")
+                || cleaned.starts_with("rule.")
+                || cleaned.starts_with("link.")
+                || cleaned.starts_with("ns.")
+                || cleaned.starts_with("prop.");
+            if is_ont_id && !allowed_ci.contains(&cleaned) {
+                reasons.push(format!(
+                    "Brief references unknown ontology item '{cleaned}'."
+                ));
+            }
+        }
+    }
+
+    // Build normalized expected counts map
+    let mut expected_map: HashMap<&'static str, usize> = HashMap::new();
+    for (k, v) in expected_counts {
+        let norm = normalize_count_key(k);
+        if !norm.is_empty() {
+            expected_map.insert(norm, *v);
+        }
+    }
+
+    // Extract explicitly mentioned counts for "official metric", "metric", "model", "protected"
+    let mut mentioned: Vec<(&'static str, usize)> = Vec::new();
+    for i in 0..tokens.len() {
+        let Ok(num) = tokens[i].parse::<usize>() else {
+            continue;
+        };
+        let next1 = tokens.get(i + 1).map(String::as_str).unwrap_or("");
+        let next2 = tokens.get(i + 2).map(String::as_str).unwrap_or("");
+        let prev1 = if i > 0 { tokens[i - 1].as_str() } else { "" };
+        let prev2 = if i > 1 { tokens[i - 2].as_str() } else { "" };
+
+        if next1 == "official" && matches!(next2, "metric" | "metrics") {
+            mentioned.push(("official metric", num));
+        } else if matches!(next1, "metric" | "metrics") && prev1 != "official" {
+            mentioned.push(("metric", num));
+        } else if matches!(next1, "model" | "models")
+            || (next1 == "semantic" && matches!(next2, "model" | "models"))
+        {
+            mentioned.push(("model", num));
+        } else if next1 == "protected"
+            || (matches!(next1, "is" | "are") && next2 == "protected")
+        {
+            mentioned.push(("protected", num));
+        } else if prev2 == "official" && matches!(prev1, "metric" | "metrics") {
+            mentioned.push(("official metric", num));
+        } else if matches!(prev1, "metric" | "metrics") {
+            mentioned.push(("metric", num));
+        } else if matches!(prev1, "model" | "models") {
+            mentioned.push(("model", num));
+        } else if prev1 == "protected" {
+            mentioned.push(("protected", num));
+        }
+    }
+
+    for (cat, found) in mentioned {
+        let expected_opt = match cat {
+            "official metric" => expected_map
+                .get("official metric")
+                .or_else(|| expected_map.get("metric"))
+                .copied(),
+            "metric" => expected_map
+                .get("metric")
+                .or_else(|| expected_map.get("official metric"))
+                .copied(),
+            other => expected_map.get(other).copied(),
+        };
+        if let Some(expected) = expected_opt {
+            if found != expected {
+                reasons.push(format!(
+                    "Count mismatch for '{cat}': brief states {found}, plan has {expected}."
+                ));
+            }
+        }
+    }
+
+    BriefAuditResult {
+        passed: reasons.is_empty(),
+        reasons,
+    }
+}
+
+fn split_plain_sentences(prompt: &str) -> Vec<String> {
+    let chars: Vec<char> = prompt.chars().collect();
+    let mut sentences = Vec::new();
+    let mut cur = String::new();
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if ch == '\n' || ch == ';' {
+            let trimmed = cur.trim().trim_end_matches(&['.', '!', '?'][..]).trim();
+            if !trimmed.is_empty() {
+                sentences.push(trimmed.to_string());
+            }
+            cur.clear();
+            continue;
+        }
+        if ch == '.' || ch == '!' || ch == '?' {
+            let next_is_sep = i + 1 == chars.len() || chars[i + 1].is_whitespace();
+            if next_is_sep {
+                let trimmed = cur.trim().trim_end_matches(&['.', '!', '?'][..]).trim();
+                if !trimmed.is_empty() {
+                    sentences.push(trimmed.to_string());
+                }
+                cur.clear();
+                continue;
+            }
+        }
+        cur.push(ch);
+    }
+    let trimmed = cur.trim().trim_end_matches(&['.', '!', '?'][..]).trim();
+    if !trimmed.is_empty() {
+        sentences.push(trimmed.to_string());
+    }
+    sentences
+}
+
+fn strip_leading_article(s: &str) -> &str {
+    let t = s.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    for prefix in ["the ", "an ", "a "] {
+        if t.len() > prefix.len() && t[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            return t[prefix.len()..].trim();
+        }
+    }
+    t
+}
+
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.to_lowercase();
+    let n = needle.to_lowercase();
+    let idx = h.find(&n)?;
+    if haystack.is_char_boundary(idx) && haystack.is_char_boundary(idx + needle.len()) {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+fn find_concept_grounded<'a>(
+    ont: &'a VirtualOntology,
+    raw: &str,
+) -> Option<&'a OntologyConcept> {
+    let q = strip_leading_article(raw);
+    if q.is_empty() {
+        return None;
+    }
+    ont.concepts
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(q) || c.name.eq_ignore_ascii_case(q))
+        .or_else(|| {
+            ont.concepts
+                .iter()
+                .find(|c| c.synonyms.iter().any(|s| s.eq_ignore_ascii_case(q)))
+        })
+}
+
+fn find_metric_grounded<'a>(
+    ont: &'a VirtualOntology,
+    raw: &str,
+) -> Option<&'a OntologyMetric> {
+    let q = strip_leading_article(raw);
+    if q.is_empty() {
+        return None;
+    }
+    ont.metrics
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(q))
+        .or_else(|| {
+            ont.metrics
+                .iter()
+                .find(|m| m.state == "certified" && m.name.eq_ignore_ascii_case(q))
+        })
+        .or_else(|| ont.metrics.iter().find(|m| m.name.eq_ignore_ascii_case(q)))
+        .or_else(|| {
+            ont.metrics.iter().find(|m| {
+                m.state == "certified" && m.synonyms.iter().any(|s| s.eq_ignore_ascii_case(q))
+            })
+        })
+        .or_else(|| {
+            ont.metrics
+                .iter()
+                .find(|m| m.synonyms.iter().any(|s| s.eq_ignore_ascii_case(q)))
+        })
+}
+
+fn find_namespace_grounded<'a>(
+    ont: &'a VirtualOntology,
+    raw: &str,
+) -> Option<&'a OntologyNamespace> {
+    let q = strip_leading_article(raw);
+    if q.is_empty() {
+        return None;
+    }
+    ont.namespaces.iter().find(|ns| {
+        ns.id.eq_ignore_ascii_case(q)
+            || ns.name.eq_ignore_ascii_case(q)
+            || ns
+                .owner_team
+                .as_deref()
+                .map(|t| t.eq_ignore_ascii_case(q))
+                .unwrap_or(false)
+    })
+}
+
+fn resolve_target_ref(
+    ont: &VirtualOntology,
+    raw: &str,
+) -> Option<(String, String, Option<String>)> {
+    if let Some(m) = find_metric_grounded(ont, raw) {
+        return Some(("metric".to_string(), m.id.clone(), m.namespace.clone()));
+    }
+    if let Some(c) = find_concept_grounded(ont, raw) {
+        return Some(("concept".to_string(), c.id.clone(), c.namespace.clone()));
+    }
+    None
+}
+
+fn capitalize_first(s: &str) -> String {
+    let mut chars = s.trim().chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+/// Deterministic plain-English steward parser ("Say it, see it").
+/// Grounds every emitted patch strictly to existing ontology concepts, metrics, and namespaces.
+/// Unresolved entity or target names are reported in `unmatched` and never fabricated.
+pub fn parse_plain_english_draft(
+    ont: &VirtualOntology,
+    prompt: &str,
+    target_id: Option<&str>,
+) -> SuggestedDraftResult {
+    let mut patches: Vec<OntologyDraftPatch> = Vec::new();
+    let mut unmatched: Vec<String> = Vec::new();
+    let mut used_rule_ids: HashSet<String> = HashSet::new();
+
+    let mut current_target: Option<(String, String, Option<String>)> = target_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|tid| resolve_target_ref(ont, tid));
+
+    let sentences = split_plain_sentences(prompt);
+    for sentence in sentences {
+        let s = sentence.trim();
+        if s.is_empty() {
+            continue;
+        }
+
+        // 1. Inheritance + optional threshold rule:
+        // "<Child> is a type of <Parent> [where <Field> is (at least|more than|at most|less than) <Value>]"
+        let inherit_markers = [
+            " is a type of ",
+            " is a subtype of ",
+            " is a kind of ",
+            " extends ",
+        ];
+        if let Some((idx, marker)) = inherit_markers
+            .iter()
+            .find_map(|m| find_ascii_ci(s, m).map(|i| (i, *m)))
+        {
+            let child_raw = strip_leading_article(&s[..idx]);
+            let rest = s[idx + marker.len()..].trim();
+            let (parent_raw, where_opt) = if let Some(w_idx) = find_ascii_ci(rest, " where ") {
+                (
+                    strip_leading_article(&rest[..w_idx]),
+                    Some(rest[w_idx + " where ".len()..].trim()),
+                )
+            } else {
+                (strip_leading_article(rest), None)
+            };
+
+            let child_opt = if child_raw.eq_ignore_ascii_case("it")
+                || child_raw.eq_ignore_ascii_case("this")
+            {
+                current_target
+                    .as_ref()
+                    .filter(|(k, _, _)| k == "concept")
+                    .and_then(|(_, id, _)| ont.concepts.iter().find(|c| c.id == *id))
+            } else {
+                find_concept_grounded(ont, child_raw)
+            };
+            let parent_opt = find_concept_grounded(ont, parent_raw);
+
+            if child_opt.is_none() {
+                unmatched.push(child_raw.to_string());
+            }
+            if parent_opt.is_none() {
+                unmatched.push(parent_raw.to_string());
+            }
+
+            if let (Some(child), Some(parent)) = (child_opt, parent_opt) {
+                if child.id != parent.id {
+                    patches.push(OntologyDraftPatch::UpdateConcept {
+                        id: child.id.clone(),
+                        name: None,
+                        namespace: None,
+                        extends: Some(parent.id.clone()),
+                        description: None,
+                        synonyms: None,
+                        state: None,
+                        locked: None,
+                    });
+                }
+                current_target = Some((
+                    "concept".to_string(),
+                    child.id.clone(),
+                    child.namespace.clone(),
+                ));
+
+                if let Some(where_clause) = where_opt.filter(|w| !w.is_empty()) {
+                    let cmp_markers = [
+                        " is at least ",
+                        " at least ",
+                        " is more than ",
+                        " more than ",
+                        " is greater than ",
+                        " greater than ",
+                        " is at most ",
+                        " at most ",
+                        " is less than ",
+                        " less than ",
+                        " is over ",
+                        " over ",
+                        " is under ",
+                        " under ",
+                    ];
+                    let field_raw = cmp_markers
+                        .iter()
+                        .find_map(|cm| find_ascii_ci(where_clause, cm).map(|ci| &where_clause[..ci]))
+                        .map(str::trim)
+                        .filter(|f| !f.is_empty())
+                        .unwrap_or("condition");
+
+                    let mut targets = vec![child.id.clone()];
+                    if let Some(matched_metric) = find_metric_grounded(ont, field_raw) {
+                        if !targets.contains(&matched_metric.id) {
+                            targets.push(matched_metric.id.clone());
+                        }
+                    }
+
+                    let mut r_id = format!("rule.{}_{}", slug(&child.name), slug(field_raw));
+                    if r_id == "rule._" || r_id.len() <= 6 {
+                        r_id = format!("rule.{}_threshold", slug(&child.name));
+                    }
+                    if !used_rule_ids.insert(r_id.clone()) {
+                        r_id = format!("{r_id}_{}", used_rule_ids.len() + 1);
+                        used_rule_ids.insert(r_id.clone());
+                    }
+
+                    patches.push(OntologyDraftPatch::UpsertRule {
+                        rule: OntologyRuleDraft {
+                            id: r_id,
+                            name: format!("{} {}", child.name, field_raw),
+                            statement: format!("{} where {}.", child.name, where_clause),
+                            namespace: child.namespace.clone(),
+                            scope: Some("concept".to_string()),
+                            targets,
+                            severity: Some("must".to_string()),
+                            tags: vec!["threshold".to_string()],
+                            state: Some("certified".to_string()),
+                            locked: None,
+                        },
+                    });
+                }
+            }
+            continue;
+        }
+
+        // 2. Synonym additions:
+        // "add <word> as another name for <Target>" / "add <word> as [a] synonym for <Target>"
+        let syn_parsed: Option<(String, String)> = {
+            let lower = s.to_lowercase();
+            if lower.starts_with("add ") {
+                let body = s[4..].trim();
+                let markers = [
+                    " as another name for ",
+                    " as a synonym for ",
+                    " as synonym for ",
+                ];
+                if let Some((idx, m)) = markers
+                    .iter()
+                    .find_map(|m| find_ascii_ci(body, m).map(|i| (i, *m)))
+                {
+                    let word = body[..idx]
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == '\'')
+                        .trim()
+                        .to_string();
+                    let target = strip_leading_article(&body[idx + m.len()..]).to_string();
+                    Some((word, target))
+                } else if lower.starts_with("add synonym ") {
+                    let body2 = s["add synonym ".len()..].trim();
+                    find_ascii_ci(body2, " for ").map(|idx| {
+                        let word = body2[..idx]
+                            .trim()
+                            .trim_matches(|c| c == '"' || c == '\'')
+                            .trim()
+                            .to_string();
+                        let target = strip_leading_article(&body2[idx + 5..]).to_string();
+                        (word, target)
+                    })
+                } else {
+                    None
+                }
+            } else {
+                let markers = [" is another name for ", " is a synonym for "];
+                markers
+                    .iter()
+                    .find_map(|m| find_ascii_ci(s, m).map(|i| (i, *m)))
+                    .map(|(idx, m)| {
+                        let word = s[..idx]
+                            .trim()
+                            .trim_matches(|c| c == '"' || c == '\'')
+                            .trim()
+                            .to_string();
+                        let target = strip_leading_article(&s[idx + m.len()..]).to_string();
+                        (word, target)
+                    })
+            }
+        };
+
+        if let Some((syn_word, target_raw)) = syn_parsed {
+            if syn_word.is_empty() {
+                unmatched.push(s.to_string());
+                continue;
+            }
+            let resolved = if target_raw.eq_ignore_ascii_case("it")
+                || target_raw.eq_ignore_ascii_case("this")
+            {
+                current_target.clone()
+            } else {
+                resolve_target_ref(ont, &target_raw)
+            };
+            if let Some((kind, id, ns)) = resolved {
+                patches.push(OntologyDraftPatch::AddSynonym {
+                    target_kind: kind.clone(),
+                    target_id: id.clone(),
+                    synonym: syn_word,
+                });
+                current_target = Some((kind, id, ns));
+            } else {
+                unmatched.push(target_raw);
+            }
+            continue;
+        }
+
+        // 3. Owner / namespace update:
+        // "[<Target> [is]] owned by <Area>"
+        if let Some(ow_idx) = find_ascii_ci(s, "owned by ") {
+            let area_raw = strip_leading_article(&s[ow_idx + "owned by ".len()..]);
+            let prefix = s[..ow_idx].trim();
+            let prefix_clean = prefix
+                .strip_suffix(" is")
+                .or_else(|| prefix.strip_suffix(" IS"))
+                .unwrap_or(prefix)
+                .trim();
+
+            let ns_opt = find_namespace_grounded(ont, area_raw);
+            let target_opt = if prefix_clean.is_empty()
+                || prefix_clean.eq_ignore_ascii_case("it")
+                || prefix_clean.eq_ignore_ascii_case("this")
+            {
+                current_target.clone()
+            } else {
+                resolve_target_ref(ont, prefix_clean)
+            };
+
+            if ns_opt.is_none() {
+                unmatched.push(area_raw.to_string());
+            }
+            if !prefix_clean.is_empty() && target_opt.is_none() {
+                unmatched.push(prefix_clean.to_string());
+            }
+
+            if let (Some(ns), Some((kind, id, _))) = (ns_opt, target_opt) {
+                if kind == "concept" {
+                    patches.push(OntologyDraftPatch::UpdateConcept {
+                        id: id.clone(),
+                        name: None,
+                        namespace: Some(ns.id.clone()),
+                        extends: None,
+                        description: None,
+                        synonyms: None,
+                        state: None,
+                        locked: None,
+                    });
+                } else {
+                    patches.push(OntologyDraftPatch::UpdateMetric {
+                        id: id.clone(),
+                        name: None,
+                        namespace: Some(ns.id.clone()),
+                        description: None,
+                        synonyms: None,
+                        state: None,
+                        locked: None,
+                    });
+                }
+                current_target = Some((kind, id, Some(ns.id.clone())));
+            }
+            continue;
+        }
+
+        // 4. Exclusions and mandatory business rules:
+        // "exclude <clause>" / "always <clause>" / "never <clause>" / "must <clause>"
+        let lower_s = s.to_lowercase();
+        let is_rule_clause = lower_s.starts_with("exclude ")
+            || lower_s.starts_with("always ")
+            || lower_s.starts_with("never ")
+            || lower_s.starts_with("must ");
+        if is_rule_clause {
+            let tag = if lower_s.starts_with("exclude ") {
+                "exclusion"
+            } else {
+                "business_rule"
+            };
+            let base_slug = slug(s);
+            let short_slug: String = base_slug.chars().take(48).collect();
+            let mut r_id = format!("rule.{}", short_slug.trim_end_matches('_'));
+            if r_id == "rule." {
+                r_id = "rule.business_rule".to_string();
+            }
+            if !used_rule_ids.insert(r_id.clone()) {
+                r_id = format!("{r_id}_{}", used_rule_ids.len() + 1);
+                used_rule_ids.insert(r_id.clone());
+            }
+            let (scope, targets, namespace) = if let Some((kind, id, ns)) = &current_target {
+                (Some(kind.clone()), vec![id.clone()], ns.clone())
+            } else {
+                (Some("global".to_string()), vec![], None)
+            };
+            let stmt = format!("{}.", capitalize_first(s));
+            let name: String = capitalize_first(s).chars().take(64).collect();
+            patches.push(OntologyDraftPatch::UpsertRule {
+                rule: OntologyRuleDraft {
+                    id: r_id,
+                    name,
+                    statement: stmt,
+                    namespace,
+                    scope,
+                    targets,
+                    severity: Some("must".to_string()),
+                    tags: vec![tag.to_string()],
+                    state: Some("certified".to_string()),
+                    locked: None,
+                },
+            });
+            continue;
+        }
+
+        // Unrecognized clause: report transparently instead of inventing edits
+        unmatched.push(s.to_string());
+    }
+
+    let summary = if patches.is_empty() {
+        if unmatched.is_empty() {
+            "No edits proposed from an empty request.".to_string()
+        } else {
+            format!(
+                "Could not match {} item(s) to the current ontology.",
+                unmatched.len()
+            )
+        }
+    } else {
+        let word = if patches.len() == 1 { "edit" } else { "edits" };
+        if unmatched.is_empty() {
+            format!(
+                "Proposed {} {} grounded to existing items.",
+                patches.len(),
+                word
+            )
+        } else {
+            format!(
+                "Proposed {} {} grounded to existing items ({} unmatched).",
+                patches.len(),
+                word,
+                unmatched.len()
+            )
+        }
+    };
+
+    SuggestedDraftResult {
+        summary,
+        patches,
+        unmatched,
+    }
+}

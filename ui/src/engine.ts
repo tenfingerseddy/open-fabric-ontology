@@ -1,5 +1,5 @@
 import { TEAM } from './demoData';
-import type { Change, Compare, Hop, Impact, Item, PlanResult, Rule, Saved, Slot, State, Status, Value, World } from './types';
+import type { Change, Compare, Hop, Impact, Item, Patch, PlanResult, Rule, Saved, Slot, State, Status, Value, World } from './types';
 
 export const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 export const people = (n: number) => (n === 1 ? '1 person' : `${n} people`);
@@ -14,6 +14,17 @@ export const when = (iso?: string | Date) => {
   const d = iso ? new Date(iso) : new Date();
   if (Number.isNaN(+d)) return String(iso ?? '');
   return d.toLocaleString('en-AU', { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' }).replace(' at ', ', ');
+};
+
+/** Draft key for patches the sentence builder has no box for, each kept as the exact JSON to send. */
+export const MORE = 'more';
+const patchLine = (p: Patch) => {
+  const rule = p.rule as { statement?: string } | undefined, names = p.synonyms as string[] | undefined;
+  if (rule) return `Rule: ${String(rule.statement ?? '').replace(/\.$/, '')}`;
+  if (p.op === 'add_synonym') return `Also called "${String(p.synonym)}"`;
+  if (p.op === 'delete_rule') return 'One rule is removed';
+  if (p.op === 'update_link') return 'A connection is reworded';
+  return [p.name && `Name is now "${String(p.name)}"`, p.description && `Meaning is now "${String(p.description).replace(/\.$/, '')}"`, names && `Also called ${names.join(', ')}`].filter(Boolean).join('; ') || 'Other details change';
 };
 
 /** Read-only answers about one world plus one screen state. Rebuilt on each render. */
@@ -71,25 +82,34 @@ export class Engine {
   synOf = (id: string) => [
     ...this.item(id).syn,
     ...(this.w.live ? [] : TEAM.filter((t) => t.syn?.[0] === id && this.s.teamDone.includes(t.id)).map((t) => t.syn![1])),
+    ...this.extras(id).filter((p) => p.op === 'add_synonym').map((p) => String(p.synonym)),
     ...this.s.reqs.filter((r) => r.to === id && this.s.dec['r_' + r.word]?.v === 'add').map((r) => r.word),
   ];
   rulesOf(id: string): Rule[] {
     const t = this.item(id);
     const inherited = [t.parent, ...(t.ruleParents ?? [])].filter((p): p is string => !!p && !!this.item(p));
-    return [...t.rules, ...inherited.flatMap((p) => this.item(p).rules.filter((r) => r.when !== 'Good to know').map((r) => ({ ...r, from: p })))];
+    const drafted = this.extras(id).flatMap((p) => (p.op === 'upsert_rule' ? [{ when: 'Always', text: String((p.rule as { statement: string }).statement), draft: !(this.s.pub[id]?.[MORE] ?? []).includes(JSON.stringify(p)) }] : []));
+    return [...t.rules, ...drafted, ...inherited.flatMap((p) => this.item(p).rules.filter((r) => r.when !== 'Good to know').map((r) => ({ ...r, from: p })))];
   }
 
   /* ---------- draft values ---------- */
   slots = (id: string) => (this.item(id).sentence ?? []).filter((p): p is Slot => typeof p === 'object');
   slot = (id: string, key: string) => this.slots(id).find((s) => s.key === key)!;
-  base = (id: string, key: string): Value => this.s.pub[id]?.[key] ?? this.slot(id, key).value;
+  base = (id: string, key: string): Value => this.s.pub[id]?.[key] ?? this.slot(id, key)?.value ?? [];
   val = (id: string, key: string): Value => this.s.drafts[id]?.[key] ?? this.base(id, key);
+  extras = (id: string): Patch[] => (this.val(id, MORE) as string[]).map((x) => JSON.parse(x) as Patch);
   draftLines = (id: string) =>
-    Object.entries(this.s.drafts[id] ?? {}).map(([k, v]) => k === 'desc' ? `Meaning is now "${String(v).trim().replace(/\.$/, '')}"` : `${this.slot(id, k).label}: ${show(this.base(id, k), this.slot(id, k))} -> ${show(v, this.slot(id, k))}`);
+    Object.entries(this.s.drafts[id] ?? {}).flatMap(([k, v]) => k === MORE ? (v as string[]).filter((x) => !this.base(id, MORE).includes(x)).map((x) => patchLine(JSON.parse(x) as Patch)) : k === 'desc' ? `Meaning is now "${String(v).trim().replace(/\.$/, '')}"` : `${this.slot(id, k).label}: ${show(this.base(id, k), this.slot(id, k))} -> ${show(v, this.slot(id, k))}`);
   isSoft = (id: string) => {
     const d = this.s.drafts[id];
-    return !!d && Object.keys(d).every((k) => this.slot(id, k).soft);
+    return !!d && Object.keys(d).every((k) => (k === MORE ? this.extras(id).every((p) => p.op === 'add_synonym') : this.slot(id, k).soft));
   };
+
+  /** Writes a number the way this item already writes it, for example A$250,000. */
+  numberLike(id: string, key: string, n: number) {
+    const m = /^(\D*)[\d,.]+(\D*)$/.exec(String(this.base(id, key))), [pre, post] = this.w.live ? [m?.[1] ?? '', m?.[2] ?? ''] : [this.val(id, 'field') === 'Annual revenue' ? 'A$' : '', ''];
+    return pre + n.toLocaleString('en-AU') + post;
+  }
 
   /* ---------- Ripple ---------- */
   impact(id: string, soft = false): Impact {
@@ -150,7 +170,7 @@ export class Engine {
     for (const id of Object.keys(s.drafts)) {
       const soft = this.isSoft(id), r = this.impact(id, soft);
       out.push({
-        id: 'd_' + id, title: `${this.full(id)}: ${soft ? 'owner changes' : 'definition edited'}`, detail: this.draftLines(id).join('. '), by: 'You',
+        id: 'd_' + id, title: `${this.full(id)}: ${!soft ? 'definition edited' : s.drafts[id][MORE] ? 'details added' : 'owner changes'}`, detail: this.draftLines(id).join('. '), by: 'You',
         risk: 4 + 4 * r.metrics.length + 6 * r.locked.length, figures: r.metrics.length > 0, hits: r.metrics,
       });
     }
@@ -214,7 +234,7 @@ export function setValue(s: State, e: Engine, id: string, key: string, v: Value)
 export function startState(w: World, live = w.live): State {
   return {
     tab: 'map', sel: w.startAt, back: [], page: 0, rev: false, path: null, preview: false, ai: w.aiReady, drafts: {}, pub: {}, tick: {},
-    team: live ? [] : TEAM.map((t) => t.id), teamDone: [], dec: {}, undo: null, names: {}, live: {}, fig: null, cite: null, cmp: w.compares[0]?.key ?? '', review: null,
+    team: live ? [] : TEAM.map((t) => t.id), teamDone: [], dec: {}, undo: null, names: {}, live: {}, fig: null, cite: null, said: null, cmp: w.compares[0]?.key ?? '', review: null,
     reqs: structuredClone(w.requests), versions: structuredClone(w.versions), tech: false, restore: null, ckName: live ? '' : 'q4-board-pack', ckNote: '',
   };
 }

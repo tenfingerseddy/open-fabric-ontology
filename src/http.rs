@@ -2,7 +2,7 @@
 
 use crate::dax::FilterSpec;
 use crate::engine::{
-    normalize_etag, AppApiError, PublishDraftRequest, RouterEngine, SingleQuerySpec,
+    normalize_etag, AiBriefRequest, AppApiError, PublishDraftRequest, RouterEngine, SingleQuerySpec,
 };
 use crate::mcp::{handle_rpc, LATEST_PROTOCOL_VERSION};
 use crate::ontology::OntologyDraftPatch;
@@ -75,7 +75,11 @@ pub fn build_router_with_options(engine: RouterEngine, opts: HttpServerOptions) 
         .route("/v1/app/compare-live", post(http_app_compare_live))
         .route("/v1/app/missing-word", post(http_app_missing_word))
         .route("/v1/app/graph-path", post(http_app_graph_path))
-        .route("/v1/app/export", get(http_app_export));
+        .route("/v1/app/export", get(http_app_export))
+        .route("/v1/app/ai/search", post(http_app_ai_search))
+        .route("/v1/app/ai/brief", post(http_app_ai_brief))
+        .route("/v1/app/ai/suggest-draft", post(http_app_ai_suggest_draft))
+        .route("/v1/app/ai/pii-check", post(http_app_ai_pii_check));
 
     if serve_root_ui {
         router = router.route("/", get(serve_embedded_ui));
@@ -190,6 +194,10 @@ fn is_csrf_protected_path(path: &str) -> bool {
             | "/v1/ontology/publish-draft"
             | "/v1/app/restore"
             | "/v1/app/missing-word"
+            | "/v1/app/ai/search"
+            | "/v1/app/ai/brief"
+            | "/v1/app/ai/suggest-draft"
+            | "/v1/app/ai/pii-check"
     )
 }
 
@@ -605,6 +613,96 @@ async fn http_app_export(
                 .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
             resp
         }
+        Err(e) => app_err_resp(e),
+    }
+}
+
+fn default_ai_search_limit() -> usize {
+    6
+}
+
+#[derive(Deserialize)]
+struct AiSearchBody {
+    query: String,
+    #[serde(default = "default_ai_search_limit")]
+    limit: usize,
+}
+
+async fn http_app_ai_search(
+    State(st): State<HttpAppState>,
+    headers: HeaderMap,
+    Json(body): Json<AiSearchBody>,
+) -> Response {
+    let eng = scoped_engine(&st.engine, &headers);
+    match eng.app_ai_search(&body.query, body.limit).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => app_err_resp(e),
+    }
+}
+
+async fn http_app_ai_brief(
+    State(st): State<HttpAppState>,
+    headers: HeaderMap,
+    Json(body): Json<AiBriefRequest>,
+) -> Response {
+    let eng = scoped_engine(&st.engine, &headers);
+    match eng.app_ai_brief(body).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => app_err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct AiSuggestDraftBody {
+    #[serde(default)]
+    base_etag: String,
+    prompt: String,
+    #[serde(default)]
+    target_id: Option<String>,
+}
+
+async fn http_app_ai_suggest_draft(
+    State(st): State<HttpAppState>,
+    headers: HeaderMap,
+    Json(body): Json<AiSuggestDraftBody>,
+) -> Response {
+    let eng = scoped_engine(&st.engine, &headers);
+    match eng
+        .app_ai_suggest_draft(&body.base_etag, &body.prompt, body.target_id.as_deref())
+        .await
+    {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => app_err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct AiPiiTextItem {
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct AiPiiCheckBody {
+    #[serde(default)]
+    texts: Vec<AiPiiTextItem>,
+}
+
+async fn http_app_ai_pii_check(
+    State(st): State<HttpAppState>,
+    headers: HeaderMap,
+    Json(body): Json<AiPiiCheckBody>,
+) -> Response {
+    let eng = scoped_engine(&st.engine, &headers);
+    let pairs: Vec<(String, String)> = body
+        .texts
+        .into_iter()
+        .map(|item| (item.label, item.text))
+        .collect();
+    match eng.app_ai_pii_check(pairs).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
         Err(e) => app_err_resp(e),
     }
 }

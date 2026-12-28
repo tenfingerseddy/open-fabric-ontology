@@ -1,7 +1,7 @@
-import { useApp } from '../app-context';
+import { useApp, useBrief } from '../app-context';
 import { DetailPanel } from './DetailPanel';
 import { EgoMap } from './EgoMap';
-import { Icon, Suggested } from './bits';
+import { Icon, Queued, Suggested } from './bits';
 
 function Rail() {
   const { w, e, s, go } = useApp(), r = e.ripple(), things = e.things(), label = { ok: 'Certified', rev: 'Needs review', old: 'Needs review', auto: 'Not certified yet' };
@@ -64,8 +64,9 @@ function PathRibbon() {
 
 function Ribbon() {
   const { e, s, act, live, resetDraft, openTab, mapPlan } = useApp();
+  const r = e.ripple(), plan = s.drafts[s.sel] && r && mapPlan?.result?.validation?.ok !== false ? mapPlan?.result : undefined;
+  const ai = useBrief(plan ? { kind: 'ripple', plan_sha256: plan.plan_sha256, candidate_sha256: plan.candidate_sha256, audience: e.areasOf(r!.metrics) || e.item(s.sel).area } : null);
   if (s.path) return <PathRibbon />;
-  const r = e.ripple();
   if (!r) return <div id="rib" aria-live="polite" />;
   const draft = !!s.drafts[s.sel], b = e.brief(s.sel, r), waiting = live && draft && !mapPlan?.result && !mapPlan?.error, bad = mapPlan?.error ?? (mapPlan?.result?.validation?.ok === false ? 'This draft breaks a rule of the file, so it cannot be published yet.' : ''), risk = mapPlan?.result?.plan?.risk_score;
   return (
@@ -76,7 +77,7 @@ function Ribbon() {
           {draft ? <><button className="btn sm" onClick={resetDraft}>Reset draft</button><button className="btn sm pri" onClick={() => openTab('publish')}>Review in Publish</button></> : <button className="btn sm" onClick={() => act((x) => { x.preview = false; })}>Close preview</button>}
         </div>
       </div>
-      <p id="brief">{b.suggested && <Suggested />}{bad ? `${bad} ` : ''}{b.text}{draft && risk !== undefined ? ` Risk score ${risk} / 100.` : ''}</p>
+      <p id="brief">{(b.suggested || ai.text) && <Suggested />}{bad ? `${bad} ` : ''}{ai.text ?? b.text}{draft && risk !== undefined ? ` Risk score ${risk} / 100.` : ''}{ai.queued && <>{' '}<Queued /></>}</p>
     </div>
   );
 }

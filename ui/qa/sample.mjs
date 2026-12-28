@@ -1,8 +1,8 @@
 /* Clicks through the sample workspace at one screen size. The map walk and the edit to publish flow are separate runs. */
 import { CHROME, F, chromium, tally } from './lib.mjs';
 const [w,h]=process.argv[2].split('x').map(Number),O=process.env.QA_SHOTS;
-const part=process.argv[3]??'map';
-const {ok,done}=tally(`sample ${part} ${w}x${h}`);
+const part=process.argv[3]??'map',half=process.argv[4];
+const {ok,done}=tally(`sample ${part}${half?` ${half} of 2`:''} ${w}x${h}`);
 const BAN=/\b(RDF|OWL|triples?|YAML|DAG|AST|namespace|canonical|nodes?|edges?)\b/i;
 const b=await chromium.launch({executablePath:CHROME});
 {
@@ -36,7 +36,7 @@ const b=await chromium.launch({executablePath:CHROME});
  await chk('map');await shot('1-map');
  ok((await T('#tabs')).replace(/\s+/g,' ').includes('To decide (3)')&&(await T('#tabs')).includes('Publish (2)'),tag+' badges');
  const ids=await p.$$eval('#rail [data-act=go]',e=>e.map(x=>x.dataset.v));
- for(const i of [...ids,'m_fin','m_sal','m_ops']){await open(i);await chk('item '+i);
+ for(const i of [...ids,'m_fin','m_sal','m_ops'].filter((_,n)=>!half||n%2===half-1)){await open(i);await chk('item '+i);
    if(await p.locator('#boxes .more').count()){await p.click('#boxes .more');await chk('expanded '+i)}
    const pv=p.locator('#bar button:has-text("Preview")');if(await pv.count()){await pv.click();await chk('preview '+i);await drawn(i);if(i==='net'&&w!==1440)await shot('x-preview-net');await pv.click()}
    await p.click('#bar button:has-text("Read backwards")');await chk('backwards '+i);await p.click('#bar button:has-text("Read backwards")')}
@@ -55,8 +55,18 @@ const b=await chromium.launch({executablePath:CHROME});
  await p.selectOption('#sent [data-slot=owner]','Sales');ok((await T('#rip')).includes('No official figures move'),tag+' owner edit');await p.click('#sent button:has-text("Reset")');
  await p.click('#rail [data-v=net]');await p.click('#sent .chip:has-text("Freight")');await chk('net edit');await shot('x-net-edit');ok((await T('#rip')).includes('Affects'),tag+' chip ripple');await p.click('#sent button:has-text("Reset")');
  await p.click('#rail [data-v=ent]');await p.fill('#sent input','');ok((await T('#tabs')).includes('Publish (2)'),tag+' empty not queued');await p.fill('#sent input','250000');
+ // describe a change, all in the page
+ const say=async t=>{await p.fill('#say input',t);await p.keyboard.press('Enter');await p.waitForTimeout(60)};
+ await p.click('#sent button:has-text("Reset")');await p.fill('#say input','Customer');ok((await T('#tabs')).includes('Publish (2)'),tag+' typing drafts nothing');
+ await say('Enterprise Customer is a type of Customer where Annual revenue is at least A$250,000. Exclude test accounts. Paint it green.');
+ ok((await p.inputValue('#sent [data-slot=val]'))==='A$250,000'&&(await T('#rip')).includes('Affects 4 official metrics')&&(await T('#tabs')).includes('Publish (3)'),tag+' described draft',await T('#rip'));
+ ok((await T('#said')).includes('Drafted from your wording')&&(await T('#said')).includes('Not used: Paint it green'),tag+' said',await T('#said'));ok((await T('#panel .rules')).includes('Exclude test accounts.'),tag+' drafted rule');await chk('described');await shot('p2-describe');
+ await say('Number of orders is over 1.5k');ok((await p.inputValue('#sent [data-slot=val]'))==='1,500'&&(await p.inputValue('#sent [data-slot=op]'))==='more than'&&(await p.inputValue('#sent [data-slot=field]'))==='Number of orders',tag+' other field');
+ await p.click('#dft button');ok((await T('#tabs')).includes('Publish (2)')&&!(await T('#said')).trim(),tag+' described reset');await say('Paint it green');ok((await T('#said')).includes('Nothing here could be drafted')&&(await T('#tabs')).includes('Publish (2)'),tag+' nothing guessed');await chk('not drafted');
+ await p.click('#rail [data-v=net]');await say('Keep freight. Owned by Sales.');ok((await p.getAttribute('.chip:has-text("Freight")','aria-pressed'))==='false'&&(await p.inputValue('#sent [data-slot=owner]'))==='Sales',tag+' chips and owner');await p.click('#dft button');await p.click('#rail [data-v=gmx]');ok(!(await p.locator('#say').count()),tag+' protected has no helper');
+ await p.click('#rail [data-v=ent]');await p.fill('#sent input >> nth=0','250000');
  // search + mcp
- await p.fill('#q','takings');ok((await T('#drop')).includes("No match yet for 'takings'"),tag+' takings none');await shot('x-search-none');await p.click('#drop button:has-text("Ask for this")');ok((await T('#drop')).includes('You asked for this'),tag+' ask');await chk('search none');
+ await p.fill('#q','takings');ok((await T('#drop')).includes("No match yet for 'takings'"),tag+' takings none');await p.waitForTimeout(400);ok((await T('#related')).includes('Net Sales (Finance)'),tag+' related meaning');await shot('x-search-none');await p.click('#drop button:has-text("Ask for this")');ok((await T('#drop')).includes('You asked for this'),tag+' ask');await chk('search none');
  await p.fill('#q','net');await chk('search net');await shot('x-search-net');await p.keyboard.press('Escape');
  await p.click('#mcpb');await chk('mcp');ok((await p.locator('#pop dt').count())===7,tag+' 7 tools');await shot('x-mcp');await p.keyboard.press('Escape');
  // decide
@@ -78,6 +88,7 @@ const b=await chromium.launch({executablePath:CHROME});
  const n=await p.locator('[data-tick]').count(),un=await p.locator('[data-tick]:not(:checked)').count();ok(un>0,tag+' metrics unticked');
  for(let i=0;i<n;i++)await p.locator('[data-tick]').nth(i).check();ok(h1!==await T('.tech dd >> nth=0'),tag+' receipt follows');
  ok((await p.inputValue('#cko'))==='',tag+' note empty until accepted');await p.click('[data-act=note]');ok((await p.inputValue('#cko')).length>5,tag+' note');
+ await p.fill('#cko','Ask priya@contoso.com or 0412 345 678. Threshold is A$250,000 from 2026.');await p.waitForTimeout(500);ok((await T('#pii')).includes('2 personal details found'),tag+' personal details',await T('#pii'));await chk('personal details',{business:false});await shot('p2-personal');await p.fill('#cko','Signed off for the board.');await p.waitForTimeout(500);ok((await T('#pii')).includes('No personal details found'),tag+' clean',await T('#pii'));await chk('clean',{business:false});await shot('p2-clean');
  await p.click('#pubb');await p.waitForTimeout(300);ok((await T('#tabs')).includes('Publish (0)'),tag+' published');ok((await T('.hist li >> nth=0')).includes('q4-board-pack'),tag+' timeline');ok((await T('#toast')).includes('Published'),tag+' toast');await p.click('[data-act=tech]');await chk('published');await shot('7-published');
  await p.click('.hist li:has-text("q4-close") >> button:has-text("Restore") >> nth=0');await chk('restore');await shot('x-restore');await p.click('button:has-text("Go back to this version")');ok((await T('.hist li >> nth=0')).includes('q4-close-restored'),tag+' restored');ok((await T('#tabs')).includes('To decide (3)'),tag+' decisions return');
  await tab('Map');ok((await p.inputValue('#sent input'))==='A$100,000',tag+' old value back');await p.fill('#q','takings');ok((await T('#drop')).includes('No match yet'),tag+' word undone');await p.keyboard.press('Escape');await tab('Publish');

@@ -10445,3 +10445,521 @@ fn check_51_star_schema_entity_and_semantic_verb_auto_drafting() {
     assert_eq!(path["path"][0]["predicate"], "places");
     assert_eq!(path["path"][1]["predicate"], "includes");
 }
+
+#[tokio::test]
+async fn check_52_fabric_local_ai_grounding_pii_and_say_it_see_it() {
+    use axum::{routing::post, Json, Router};
+    use open_fabric_ontology::engine::FabricLocalAiConfig;
+    use open_fabric_ontology::http::{build_router_with_options, HttpServerOptions};
+
+    let (mock_url, _mock_state) = start_mock_fabric(10).await;
+    let http_client = FabricClient::build_http_client().unwrap();
+    let auth = AuthProvider::with_static_token(http_client.clone(), "tok-ai-u1", "ai-user-1");
+    let fabric = FabricClient::with_bases(
+        http_client.clone(),
+        auth,
+        &format!("{mock_url}/v1"),
+        &format!("{mock_url}/v1.0/myorg"),
+    );
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let cache_db = tmp_dir.path().join("ai_cache.sqlite");
+    let cache = std::sync::Arc::new(LocalCache::open(&cache_db).unwrap());
+    let ont_path = tmp_dir.path().join("ai_ontology.v1.json");
+    let queue_dir = tmp_dir.path().join("ai_queue");
+
+    let base_ont = open_fabric_ontology::ontology::sample_app_ontology();
+    std::fs::write(&ont_path, serde_json::to_string_pretty(&base_ont).unwrap()).unwrap();
+
+    // Start local mock Fabric User Data Function HTTP server handling semantic_search & pii_check (GLiNER)
+    let udf_app = Router::new().route(
+        "/udf",
+        post(|Json(body): Json<Value>| async move {
+            match body["op"].as_str().unwrap_or("") {
+                "pii_check" => Json(json!({
+                    "ok": true,
+                    "findings": [
+                        {
+                            "label": "Steward note",
+                            "kind": "person_name",
+                            "snippet": "Priya Patel",
+                            "suggestion": "Remove person name detected by GLiNER before saving to shared OneLake."
+                        }
+                    ]
+                })),
+                "semantic_search" => Json(json!({
+                    "ok": true,
+                    "matches": [
+                        {
+                            "id": "metric.net_sales_finance",
+                            "score": 0.94,
+                            "reason": "Semantic match from Fabric UDF"
+                        },
+                        {
+                            "id": "metric.does_not_exist_hallucinated",
+                            "score": 0.99,
+                            "reason": "Must be filtered out by grounding"
+                        }
+                    ]
+                })),
+                _ => Json(json!({ "ok": false })),
+            }
+        }),
+    );
+    let udf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let udf_addr = udf_listener.local_addr().unwrap();
+    let udf_url = format!("http://{udf_addr}/udf");
+    let udf_handle = tokio::spawn(async move {
+        axum::serve(udf_listener, udf_app).await.unwrap();
+    });
+
+    // Server 1: Offline / deterministic mode (no UDF, no Notebook queue)
+    let engine_offline = RouterEngine::new(fabric.clone(), cache.clone(), None)
+        .with_ontology_source(Some(OntologySource::LocalFile(ont_path.clone())));
+    let listener_off = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_off = format!("http://{}", listener_off.local_addr().unwrap());
+    let handle_off = tokio::spawn(async move {
+        axum::serve(listener_off, build_router(engine_offline)).await.unwrap();
+    });
+
+    // Server 2: Fabric Local AI enabled (mock UDF + temp queue dir)
+    let engine_ai = RouterEngine::new(fabric.clone(), cache.clone(), None)
+        .with_ontology_source(Some(OntologySource::LocalFile(ont_path.clone())))
+        .with_fabric_local_ai(FabricLocalAiConfig {
+            udf_url: Some(udf_url.clone()),
+            queue_dir: Some(queue_dir.clone()),
+        });
+    let listener_ai = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_ai = format!("http://{}", listener_ai.local_addr().unwrap());
+    let handle_ai = tokio::spawn(async move {
+        axum::serve(listener_ai, build_router(engine_ai)).await.unwrap();
+    });
+
+    // Server 3: Unreachable UDF URL to verify graceful fallback to local_spotlight / deterministic
+    let engine_broken_udf = RouterEngine::new(fabric.clone(), cache.clone(), None)
+        .with_ontology_source(Some(OntologySource::LocalFile(ont_path.clone())))
+        .with_fabric_local_ai(FabricLocalAiConfig {
+            udf_url: Some("http://127.0.0.1:1/unreachable-udf".to_string()),
+            queue_dir: None,
+        });
+    let listener_bad = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_bad = format!("http://{}", listener_bad.local_addr().unwrap());
+    let handle_bad = tokio::spawn(async move {
+        axum::serve(listener_bad, build_router(engine_broken_udf))
+            .await
+            .unwrap();
+    });
+
+    // Server 4: Non-loopback Bearer-guarded server for auth check
+    let engine_guarded = RouterEngine::new(fabric.clone(), cache.clone(), None)
+        .with_ontology_source(Some(OntologySource::LocalFile(ont_path.clone())));
+    let listener_guard = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_guard = format!("http://{}", listener_guard.local_addr().unwrap());
+    let handle_guard = tokio::spawn(async move {
+        axum::serve(
+            listener_guard,
+            build_router_with_options(
+                engine_guarded,
+                HttpServerOptions {
+                    serve_root_ui: true,
+                    require_bearer_auth: true,
+                    public_base_url: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+
+    // Verify GET /v1/app/snapshot reports accurate Fabric Local AI capabilities on both servers
+    let snap_off: Value = client
+        .get(format!("{base_off}/v1/app/snapshot"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap_off["ai"]["udfConfigured"], false);
+    assert_eq!(snap_off["ai"]["notebookConfigured"], false);
+    assert_eq!(snap_off["ai"]["externalMcpTools"], 7);
+    assert_eq!(snap_off["ai"]["capabilities"]["semanticSearch"], false);
+    assert_eq!(snap_off["ai"]["capabilities"]["piiCheck"], true);
+    assert_eq!(snap_off["ai"]["capabilities"]["executiveBriefs"], false);
+    assert_eq!(snap_off["ai"]["capabilities"]["sayItSeeIt"], true);
+
+    let snap_ai: Value = client
+        .get(format!("{base_ai}/v1/app/snapshot"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let etag_v1 = snap_ai["etag"].as_str().unwrap().to_string();
+    assert_eq!(snap_ai["ai"]["mode"], "fabric_local");
+    assert_eq!(snap_ai["ai"]["udfConfigured"], true);
+    assert_eq!(snap_ai["ai"]["notebookConfigured"], true);
+    assert_eq!(snap_ai["ai"]["externalMcpTools"], 7);
+    assert_eq!(snap_ai["ai"]["capabilities"]["semanticSearch"], true);
+    assert_eq!(snap_ai["ai"]["capabilities"]["piiCheck"], true);
+    assert_eq!(snap_ai["ai"]["capabilities"]["executiveBriefs"], true);
+    assert_eq!(snap_ai["ai"]["capabilities"]["sayItSeeIt"], true);
+
+    // 52a. POST /v1/app/ai/pii-check: local catches email, phone, SSN, card, secret; UDF merges GLiNER finding
+    let pii_payload = json!({
+        "texts": [
+            {
+                "label": "Steward note",
+                "text": concat!("Ask Priya Patel at priya@contoso.com or +61 412 345 678. Token: ", "sk", "-live-secret1234567890")
+            }
+        ]
+    });
+    let pii_local: Value = client
+        .post(format!("{base_off}/v1/app/ai/pii-check"))
+        .header("Origin", &base_off)
+        .json(&pii_payload)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pii_local["ok"], true);
+    assert_eq!(pii_local["source"], "deterministic");
+    assert_eq!(pii_local["clean"], false);
+    let local_kinds: Vec<&str> = pii_local["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["kind"].as_str())
+        .collect();
+    assert!(local_kinds.contains(&"email"), "52a: local caught email: {local_kinds:?}");
+    assert!(local_kinds.contains(&"phone"), "52a: local caught phone: {local_kinds:?}");
+    assert!(local_kinds.contains(&"secret"), "52a: local caught secret: {local_kinds:?}");
+
+    let pii_udf: Value = client
+        .post(format!("{base_ai}/v1/app/ai/pii-check"))
+        .header("Origin", &base_ai)
+        .json(&pii_payload)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pii_udf["ok"], true);
+    assert_eq!(pii_udf["source"], "fabric_udf");
+    assert_eq!(pii_udf["clean"], false);
+    let udf_kinds: Vec<&str> = pii_udf["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["kind"].as_str())
+        .collect();
+    assert!(udf_kinds.contains(&"email"), "52a: merged email");
+    assert!(udf_kinds.contains(&"phone"), "52a: merged phone");
+    assert!(udf_kinds.contains(&"secret"), "52a: merged secret");
+    assert!(
+        udf_kinds.contains(&"person_name"),
+        "52a: merged mock GLiNER finding: {udf_kinds:?}"
+    );
+
+    let pii_clean: Value = client
+        .post(format!("{base_off}/v1/app/ai/pii-check"))
+        .json(&json!({
+            "texts": [
+                {
+                    "label": "Clean rule",
+                    "text": "Enterprise Customer requires annual revenue of at least A$250,000."
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pii_clean["clean"], true, "52a: clean metadata has zero findings: {pii_clean}");
+
+    // 52b. POST /v1/app/ai/search: Fabric UDF grounded + fallback to local_spotlight when unreachable/off
+    let search_udf: Value = client
+        .post(format!("{base_ai}/v1/app/ai/search"))
+        .header("Origin", &base_ai)
+        .json(&json!({ "query": "takings", "limit": 6 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search_udf["ok"], true);
+    assert_eq!(search_udf["source"], "fabric_udf");
+    let udf_matches = search_udf["matches"].as_array().unwrap();
+    assert_eq!(udf_matches.len(), 1, "52b: hallucinated UDF ID filtered out: {udf_matches:?}");
+    assert_eq!(udf_matches[0]["id"], "metric.net_sales_finance");
+
+    let search_off: Value = client
+        .post(format!("{base_off}/v1/app/ai/search"))
+        .json(&json!({ "query": "takings", "limit": 6 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search_off["ok"], true);
+    assert_eq!(search_off["source"], "local_spotlight");
+    assert!(
+        search_off["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "metric.net_sales_finance"),
+        "52b: local_spotlight maps 'takings' to Net Sales: {search_off}"
+    );
+
+    let search_bad: Value = client
+        .post(format!("{base_bad}/v1/app/ai/search"))
+        .json(&json!({ "query": "takings", "limit": 6 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search_bad["ok"], true);
+    assert_eq!(
+        search_bad["source"], "local_spotlight",
+        "52b: unreachable UDF falls back cleanly to local_spotlight"
+    );
+
+    // 52d (run first so we have a real staged plan to test 52c against too!)
+    // POST /v1/app/ai/suggest-draft ("Say it, see it")
+    let suggest_resp: Value = client
+        .post(format!("{base_ai}/v1/app/ai/suggest-draft"))
+        .header("Origin", &base_ai)
+        .json(&json!({
+            "base_etag": etag_v1,
+            "prompt": "Enterprise Customer is a type of Customer where Annual revenue is at least A$250,000. Exclude test accounts.",
+            "target_id": "concept.enterprise_customer"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(suggest_resp["ok"], true, "52d: suggest-draft ok: {suggest_resp}");
+    assert_eq!(suggest_resp["source"], "deterministic");
+    assert!(
+        suggest_resp["unmatched"].as_array().unwrap().is_empty(),
+        "52d: zero unmatched items: {suggest_resp}"
+    );
+    let patches = suggest_resp["patches"].as_array().unwrap();
+    assert_eq!(patches.len(), 3, "52d: expected update_concept + 2 upsert_rule patches: {patches:?}");
+    assert_eq!(patches[0]["op"], "update_concept");
+    assert_eq!(patches[0]["id"], "concept.enterprise_customer");
+    assert_eq!(patches[0]["extends"], "concept.customer");
+    assert_eq!(patches[1]["op"], "upsert_rule");
+    assert_eq!(patches[1]["rule"]["severity"], "must");
+    assert_eq!(patches[2]["op"], "upsert_rule");
+    assert_eq!(patches[2]["rule"]["severity"], "must");
+    assert_eq!(suggest_resp["plan_preview"]["ok"], true);
+    assert_eq!(suggest_resp["plan_preview"]["validation"]["ok"], true);
+    let staged_plan_sha = suggest_resp["plan_preview"]["plan_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let staged_cand_sha = suggest_resp["plan_preview"]["candidate_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(staged_plan_sha.len(), 64);
+    assert_eq!(staged_cand_sha.len(), 64);
+
+    // Unknown targets must be reported in `unmatched` without inventing fake IDs
+    let unmatched_resp: Value = client
+        .post(format!("{base_ai}/v1/app/ai/suggest-draft"))
+        .header("Origin", &base_ai)
+        .json(&json!({
+            "base_etag": etag_v1,
+            "prompt": "Phantom Segment is a type of Customer where Spend is at least A$50,000. Add buzzword as another name for Nonexistent Metric."
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unmatched_resp["ok"], true);
+    assert!(
+        unmatched_resp["patches"].as_array().unwrap().is_empty(),
+        "52d: unknown targets produce zero fabricated patches: {unmatched_resp}"
+    );
+    let unmatched_arr = unmatched_resp["unmatched"].as_array().unwrap();
+    assert!(
+        unmatched_arr.iter().any(|v| v == "Phantom Segment")
+            && unmatched_arr.iter().any(|v| v == "Nonexistent Metric"),
+        "52d: unmatched reports unresolved names cleanly: {unmatched_arr:?}"
+    );
+    assert!(unmatched_resp["plan_preview"].is_null());
+
+    // 52c. POST /v1/app/ai/brief: atomic inbox enqueue -> audited outbox approval -> hallucinated count rejection
+    let brief_queued: Value = client
+        .post(format!("{base_ai}/v1/app/ai/brief"))
+        .header("Origin", &base_ai)
+        .json(&json!({
+            "kind": "ripple",
+            "plan_sha256": staged_plan_sha,
+            "candidate_sha256": staged_cand_sha,
+            "audience": "Finance"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(brief_queued["ok"], true);
+    assert_eq!(brief_queued["source"], "template");
+    assert_eq!(brief_queued["suggested"], false);
+    assert_eq!(brief_queued["queued"], true);
+    let qkey = brief_queued["queue_key"].as_str().unwrap().to_string();
+    let inbox_file = queue_dir.join("inbox").join(format!("{qkey}.json"));
+    assert!(
+        inbox_file.exists(),
+        "52c: atomic inbox job file created at {}",
+        inbox_file.display()
+    );
+
+    // Read expected counts from queued inbox job so outbox draft cites exact verified counts
+    let inbox_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&inbox_file).unwrap()).unwrap();
+    let exp_arr = inbox_json["expected_counts"].as_array().unwrap();
+    let get_cnt = |k: &str| -> usize {
+        exp_arr
+            .iter()
+            .find(|pair| pair[0].as_str() == Some(k))
+            .and_then(|pair| pair[1].as_u64())
+            .unwrap_or(0) as usize
+    };
+    let official_cnt = get_cnt("official metric");
+    let model_cnt = get_cnt("model");
+    let prot_cnt = get_cnt("protected");
+
+    // Write valid grounded brief to outbox/<key>.json -> approved as fabric_notebook
+    let outbox_dir = queue_dir.join("outbox");
+    std::fs::create_dir_all(&outbox_dir).unwrap();
+    let outbox_file = outbox_dir.join(format!("{qkey}.json"));
+    let good_text = format!(
+        "This update affects {official_cnt} official metrics in {model_cnt} models with {prot_cnt} protected items for Finance review."
+    );
+    std::fs::write(
+        &outbox_file,
+        serde_json::to_string_pretty(&json!({ "text": good_text })).unwrap(),
+    )
+    .unwrap();
+
+    let brief_approved: Value = client
+        .post(format!("{base_ai}/v1/app/ai/brief"))
+        .header("Origin", &base_ai)
+        .json(&json!({
+            "kind": "ripple",
+            "plan_sha256": staged_plan_sha,
+            "candidate_sha256": staged_cand_sha,
+            "audience": "Finance"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(brief_approved["ok"], true);
+    assert_eq!(
+        brief_approved["source"], "fabric_notebook",
+        "52c: audited outbox brief approved: {brief_approved}"
+    );
+    assert_eq!(brief_approved["suggested"], true);
+    assert_eq!(brief_approved["audited"], true);
+    assert_eq!(brief_approved["queued"], false);
+    assert_eq!(brief_approved["text"], good_text);
+
+    // Write hallucinated count ("Affects 99 official metrics") to outbox -> rejected back to template!
+    std::fs::write(
+        &outbox_file,
+        serde_json::to_string_pretty(&json!({
+            "text": "Affects 99 official metrics across Finance and Sales."
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let brief_rejected: Value = client
+        .post(format!("{base_ai}/v1/app/ai/brief"))
+        .header("Origin", &base_ai)
+        .json(&json!({
+            "kind": "ripple",
+            "plan_sha256": staged_plan_sha,
+            "candidate_sha256": staged_cand_sha,
+            "audience": "Finance"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(brief_rejected["ok"], true);
+    assert_eq!(
+        brief_rejected["source"], "template",
+        "52c: hallucinated outbox count rejected back to template: {brief_rejected}"
+    );
+    assert_eq!(brief_rejected["suggested"], false);
+    assert_eq!(brief_rejected["audited"], false);
+    assert_eq!(brief_rejected["audit_rejected"], true);
+    assert!(
+        !brief_rejected["text"].as_str().unwrap().contains("99"),
+        "52c: rejected text never returned to user"
+    );
+
+    // 52e. CSRF guard rejects cross-origin Origin on /v1/app/ai/suggest-draft with 403,
+    // and non-loopback Bearer guard rejects missing token with 401
+    let csrf_resp = client
+        .post(format!("{base_ai}/v1/app/ai/suggest-draft"))
+        .header("Origin", "https://evil.example")
+        .json(&json!({
+            "base_etag": etag_v1,
+            "prompt": "Exclude test accounts."
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        csrf_resp.status(),
+        StatusCode::FORBIDDEN,
+        "52e: cross-origin /v1/app/ai/suggest-draft rejected with 403"
+    );
+
+    let unauth_resp = client
+        .post(format!("{base_guard}/v1/app/ai/pii-check"))
+        .json(&json!({ "texts": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unauth_resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "52e: non-loopback /v1/app/ai/pii-check requires Bearer token (401)"
+    );
+
+    handle_guard.abort();
+    handle_bad.abort();
+    handle_ai.abort();
+    handle_off.abort();
+    udf_handle.abort();
+}

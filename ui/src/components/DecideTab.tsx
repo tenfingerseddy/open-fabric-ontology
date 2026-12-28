@@ -1,14 +1,14 @@
 import { Fragment } from 'react';
-import { useApp } from '../app-context';
+import { useApp, useBrief } from '../app-context';
 import { listOf, people, same, times } from '../engine';
 import type { Cell, Compare, Status } from '../types';
-import { Badge, Icon, Strong, Suggested } from './bits';
+import { Badge, Icon, Queued, Strong, Suggested } from './bits';
 
 const MAX_SIDE = 8;
 const HeadBadge = ({ s, id }: { s: Status | null; id: string }) => (s === null ? null : s === 'rev' ? <span className="bdg rev">Needs review</span> : <Badge id={id} />);
 
 function CompareCard({ c }: { c: Compare }) {
-  const { e, s, act, live, decide, checkPair } = useApp(), dup = c.kind === 'duplicate', f = s.fig, diffs = c.rows.filter((r) => !same(r[1], r[2]));
+  const { e, s, act, live, decide, checkPair } = useApp(), dup = c.kind === 'duplicate', f = s.fig, diffs = c.rows.filter((r) => !same(r[1], r[2])), ai = useBrief({ kind: 'conflict', left_id: c.left, right_id: c.right }), why = ai.text ?? (s.ai ? c.ai : undefined);
   const toggle = (k: string) => act((x) => { x.cite = x.cite === k ? null : k; });
   const cell = (t: Cell, side: string, i: number) => {
     let n = 0;
@@ -39,7 +39,7 @@ function CompareCard({ c }: { c: Compare }) {
           <tr><th scope="row">Status</th><td>{c.statusRow[0]}</td><td>{c.statusRow[1]}</td></tr>
         </tbody>
       </table>
-      <div className="why" id="why">{s.ai && c.ai ? <><Suggested /><span>{c.ai}</span></> : <span><Strong>{`${diffs.length} of ${c.rows.length} fields differ${diffs.length ? ':' : '.'}`}</Strong>{diffs.length ? ` ${listOf(diffs.map((d) => d[0]))}.` : ' The formulas differ inside the models.'}</span>}</div>
+      <div className="why" id="why">{why ? <><Suggested /><span>{why}</span></> : <span><Strong>{`${diffs.length} of ${c.rows.length} fields differ${diffs.length ? ':' : '.'}`}</Strong>{diffs.length ? ` ${listOf(diffs.map((d) => d[0]))}.` : ' The formulas differ inside the models.'}{ai.queued && <>{' '}<Queued /></>}</span>}</div>
       {dup && f === 'wait' && <div className="why"><span className="spin" /><span>Asking both models for the current figure</span></div>}
       {dup && f && f !== 'wait' && 'error' in f && <div className="why"><Icon name="rev" /><span>No live figures came back. {f.error}</span></div>}
       {dup && f && f !== 'wait' && 'left' in f && <>
@@ -65,13 +65,13 @@ function OpenButton({ c, label, pri }: { c: Compare; label: string; pri?: boolea
 }
 
 function DriftCard({ c, first }: { c: Compare; first: boolean }) {
-  const { s, act, live, decide } = useApp(), d = c.drift!, toggle = () => act((x) => { x.review = x.review === c.key ? null : c.key; });
+  const { s, act, live, decide } = useApp(), d = c.drift!, ai = useBrief(s.review === c.key ? { kind: 'conflict', left_id: c.left, right_id: c.right } : null), why = ai.text ?? (s.ai ? d.ai : undefined), toggle = () => act((x) => { x.review = x.review === c.key ? null : c.key; });
   return (
     <div className="card" id={first ? 'drift' : undefined}>
       <span className="bdg rev">Definition needs review</span><h2>{live ? c.title : `${c.short} changed quietly`}</h2><p>{d.text}</p>
       {s.review === c.key ? <>
         {d.certified && d.now && <dl className="fdiff"><div><dt>{live ? c.a : 'Certified'}</dt><dd>{d.certified}</dd></div><div><dt>{live ? c.b : 'Now'}</dt><dd>{d.added ? <>{d.now}<mark>{d.added}</mark></> : <mark>{d.now}</mark>}</dd></div></dl>}
-        {s.ai && d.ai ? <p style={{ marginTop: 9 }}><Suggested />{` ${d.ai}`}</p> : <p className="muted" style={{ marginTop: 9 }}>{d.plain}</p>}
+        {why ? <p style={{ marginTop: 9 }}><Suggested />{` ${why}`}</p> : <p className="muted" style={{ marginTop: 9 }}>{d.plain}{ai.queued && <>{' '}<Queued /></>}</p>}
         <div className="acts"><button className="btn pri" onClick={() => decide(c.key, 'confirm')}>{live ? 'Confirm this definition' : 'Confirm new definition'}</button><button className="btn" onClick={toggle}>Cancel</button></div>
       </> : <div className="acts"><button className="btn" onClick={toggle}>Review &amp; confirm</button><OpenButton c={c} label="Open in Compare" /></div>}
     </div>

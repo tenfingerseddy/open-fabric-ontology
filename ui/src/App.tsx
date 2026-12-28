@@ -6,14 +6,37 @@ import { PublishTab } from './components/PublishTab';
 import { TopBar } from './components/TopBar';
 import { Icon } from './components/bits';
 import { DEMO_PAIR, demoWorld } from './demoData';
-import { Engine, plural, samplePublish, sampleRestore, same, setValue, startState, when } from './engine';
+import { Engine, MORE, plural, samplePublish, sampleRestore, same, setValue, startState, when } from './engine';
 import { createHost, HostError, isAbort, type HostAdapter } from './host';
-import { liveWorld, patchesFor, verb } from './liveData';
-import type { ApiFigure, Hop, Patch, State, World } from './types';
+import { draftedFrom, liveWorld, patchesFor, verb } from './liveData';
+import { readWording } from './local';
+import type { ApiFigure, Drafted, Hop, Patch, State, Value, World } from './types';
 
 const NEWER = 'Someone published a newer version';
 const said = (x: unknown) => (x instanceof Error ? x.message : 'Something went wrong.');
 const figure = (f: ApiFigure) => f.formatted || (f.value === null || f.value === undefined ? 'Blank' : f.value.toLocaleString('en-AU'));
+
+/** One edit in the sentence builder. In the sample, a new basis for the Enterprise rule brings its own usual threshold. */
+function editValue(x: State, w: World, id: string, key: string, v: Value) {
+  const at = new Engine(w, x);
+  setValue(x, at, id, key, v);
+  if (!w.live && id === 'ent' && key === 'field') setValue(x, at, id, 'val', { 'Annual revenue': at.base('ent', 'field') === 'Annual revenue' ? String(at.base('ent', 'val')) : 'A$100,000', 'Number of orders': '50', Employees: '250' }[String(v)]!);
+}
+/** Puts drafted edits into the same draft a person would make by hand, then says what came of it. */
+function applyDrafted(x: State, w: World, id: string, d: Drafted) {
+  const ids = Object.keys(d.items), before = JSON.stringify(x.drafts), show = !ids.length || ids.includes(id) ? id : ids[0];
+  for (const k of ids) {
+    const { set, more } = d.items[k];
+    for (const [key, v] of Object.entries(set)) editValue(x, w, k, key, key === 'val' && /^\d+(\.\d+)?$/.test(String(v)) ? new Engine(w, x).numberLike(k, key, +String(v)) : v);
+    if (!more.length) continue;
+    const ruleId = (p: Patch) => (p.rule as { id?: string } | undefined)?.id, fresh = new Set(more.map(ruleId).filter(Boolean)), e = new Engine(w, x);
+    setValue(x, e, k, MORE, [...new Set([...e.extras(k).filter((p) => !fresh.has(ruleId(p))), ...more].map((p) => JSON.stringify(p)))]);
+  }
+  if (show !== id) { x.back.push(id); x.sel = show; x.page = 0; }
+  const changed = JSON.stringify(x.drafts) !== before;
+  if (changed) { x.path = null; x.preview = false; }
+  x.said = { id: show, state: changed ? 'drafted' : 'none', text: changed ? 'Drafted from your wording' : ids.length ? 'The definition already says that.' : 'Nothing here could be drafted. Name a field, a threshold or a rule.', unmatched: d.unmatched };
+}
 
 /* "Not now" hides an item for 7 days on this device. */
 const LATER = 'open-fabric-ontology.later';
@@ -50,7 +73,7 @@ function Workspace({ host, first }: { host: HostAdapter | null; first: World }) 
   const act = useCallback((edit: (x: State) => void) => setState((old) => { const x = structuredClone(old); edit(x); return x; }), []);
   const [note, setNote] = useState({ text: '', on: false }), [newer, setNewer] = useState(false), [busy, setBusy] = useState(false);
   const [mapPlan, setMapPlan] = useState<PlanState>(null), [allPlan, setAllPlan] = useState<PlanState>(null), [tickedPlan, setTickedPlan] = useState<PlanState>(null);
-  const timer = useRef(0), figCall = useRef<AbortController>(null), pairCall = useRef<AbortController>(null), latest = useRef(s);
+  const timer = useRef(0), figCall = useRef<AbortController>(null), sayCall = useRef<AbortController>(null), pairCall = useRef<AbortController>(null), latest = useRef(s);
   latest.current = s;
 
   const toast = (text: string) => { setNote({ text, on: true }); clearTimeout(timer.current); timer.current = window.setTimeout(() => setNote((n) => ({ ...n, on: false })), 3600); };
@@ -112,12 +135,12 @@ function Workspace({ host, first }: { host: HostAdapter | null; first: World }) 
     setWorld(next); setNewer(false);
     act((x) => {
       for (const id of done) { const k = id.slice(2); if (id.startsWith('d_')) delete x.drafts[k]; else delete x.dec[id.startsWith('s_') ? 'r_' + k : k]; delete x.tick[id]; }
-      x.reqs = structuredClone(next.requests).filter((r) => !done.includes('s_' + r.word)); x.versions = structuredClone(next.versions); x.live = {}; x.fig = null; x.cite = null; x.restore = null; x.undo = null; x.path = null; x.preview = false;
+      x.reqs = structuredClone(next.requests).filter((r) => !done.includes('s_' + r.word)); x.versions = structuredClone(next.versions); x.live = {}; x.fig = null; x.cite = null; x.restore = null; x.undo = null; x.path = null; x.preview = false; x.said = null;
       const keys = new Set([...next.compares.map((c) => c.key), ...x.reqs.map((r) => 'r_' + r.word)]);
       for (const k of Object.keys(x.dec)) if (!keys.has(k)) delete x.dec[k];
       for (const [id, d] of Object.entries(x.drafts)) {
         const slots = next.items[id]?.sentence?.filter((p) => typeof p === 'object') ?? [];
-        for (const [k, v] of Object.entries(d)) { const slot = slots.find((q) => q.key === k); if (!slot || same(slot.value, v)) delete d[k]; }
+        for (const [k, v] of Object.entries(d)) { if (k === MORE) continue; const slot = slots.find((q) => q.key === k); if (!slot || same(slot.value, v)) delete d[k]; }
         if (!Object.keys(d).length || next.items[id]?.locked) delete x.drafts[id];
       }
       hideLater(x, next);
@@ -126,26 +149,39 @@ function Workspace({ host, first }: { host: HostAdapter | null; first: World }) 
       x.cmp = next.compares.find((c) => !x.dec[c.key])?.key ?? '';
     });
   };
-  const dropCalls = () => { figCall.current?.abort(); pairCall.current?.abort(); };
+  const dropCalls = () => { figCall.current?.abort(); pairCall.current?.abort(); sayCall.current?.abort(); };
   useEffect(() => dropCalls, []);
-  const calm = (x: State) => { for (const k of Object.keys(x.live)) if (x.live[k] === 'wait') delete x.live[k]; if (x.fig === 'wait') x.fig = null; };
+  const calm = (x: State) => { for (const k of Object.keys(x.live)) if (x.live[k] === 'wait') delete x.live[k]; if (x.fig === 'wait') x.fig = null; if (x.said?.state === 'wait') x.said = null; };
 
+  const helper = w.aiReady && !s.ai ? null : host;
   const api: AppApi = {
-    w, s, e, live, act, toast, path, mapPlan: planNow, allPlan: fresh(allPlan, allKey), tickedPlan: fresh(tickedPlan, tickedKey), busy,
+    w, s, e, live, helper, act, toast, path, mapPlan: planNow, allPlan: fresh(allPlan, allKey), tickedPlan: fresh(tickedPlan, tickedKey), busy,
     go(id, noBack) {
       dropCalls();
-      act((x) => { calm(x); if (!noBack && id !== x.sel) x.back.push(x.sel); x.sel = id; x.page = 0; x.preview = false; x.path = null; x.tab = 'map'; });
+      act((x) => { calm(x); if (!noBack && id !== x.sel) x.back.push(x.sel); if (id !== x.sel) x.said = null; x.sel = id; x.page = 0; x.preview = false; x.path = null; x.tab = 'map'; });
     },
     openTab(tab) { dropCalls(); act((x) => { calm(x); x.tab = tab; }); },
     edit(key, v) {
       act((x) => {
-        const at = new Engine(w, x), id = x.sel;
-        setValue(x, at, id, key, v);
-        if (!live && id === 'ent' && key === 'field') setValue(x, at, id, 'val', { 'Annual revenue': at.base('ent', 'field') === 'Annual revenue' ? String(at.base('ent', 'val')) : 'A$100,000', 'Number of orders': '50', Employees: '250' }[String(v)]!);
+        editValue(x, w, x.sel, key, v);
         x.path = null;
       });
     },
-    resetDraft() { act((x) => { delete x.drafts[x.sel]; x.preview = false; }); toast('Draft cleared. Nothing was published.'); },
+    resetDraft() { act((x) => { delete x.drafts[x.sel]; x.preview = false; x.said = null; }); toast('Draft cleared. Nothing was published.'); },
+    describe(wording) {
+      const id = s.sel, text = wording.trim();
+      if (!text) return;
+      sayCall.current?.abort();
+      const ctl = (sayCall.current = new AbortController()), here = () => readWording(e, id, text), put = (d: Drafted) => { if (!ctl.signal.aborted) act((x) => applyDrafted(x, w, id, d)); };
+      if (!helper) { put(here()); return; }
+      act((x) => { x.said = { id, state: 'wait', text: 'Reading your wording', unmatched: [] }; });
+      helper.suggestDraft(w.etag, text, id, ctl.signal).then((r) => put(draftedFrom(w, r.patches ?? [], id, r.unmatched)), (x) => {
+        if (isAbort(x)) return;
+        if (x instanceof HostError && x.status === 404) { put(here()); return; } /* an older service without this helper */
+        act((y) => { y.said = x instanceof HostError && x.status === 412 ? null : { id, state: 'none', text: said(x), unmatched: [] }; });
+        if (x instanceof HostError && x.status === 412) problem(x);
+      });
+    },
     decide(key, choice) {
       let text: string;
       if (key.startsWith('r_')) { const r = s.reqs.find((q) => 'r_' + q.word === key)!; text = choice === 'add' ? `"${r.word}" now finds ${e.full(r.to)}.` : 'Moved out of your list. It comes back in 7 days.'; }
@@ -163,7 +199,7 @@ function Workspace({ host, first }: { host: HostAdapter | null; first: World }) 
       toast('Undone. It is back on your list.');
     },
     toggleAi() {
-      if (live && !w.aiReady) { toast('Fabric Local AI is not set up here yet. Every screen works without it.'); return; }
+      if (live && !w.aiReady) return; /* the top bar explains how to set it up */
       act((x) => { x.ai = !x.ai; });
     },
     ask(word) {

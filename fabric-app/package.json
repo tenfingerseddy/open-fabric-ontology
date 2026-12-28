@@ -1,0 +1,15 @@
+{
+  "name": "open-fabric-ontology-fabric-app",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Microsoft Fabric App host runtime and Fabric Local AI pack for Open Fabric Ontology",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test test/host.test.mjs",
+    "verify-rls": "node verify-two-user-rls.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

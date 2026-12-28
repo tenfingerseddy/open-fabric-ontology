@@ -1,5 +1,5 @@
-import { listOf, when } from './engine';
-import type { Cell, Choice, Cite, Compare, Edge, Item, OntMetric, OntRule, Ontology, Patch, Rule, ServedState, Slot, Snapshot, State, Status, Value, Version, World } from './types';
+import { listOf, MORE, when } from './engine';
+import type { Cell, Choice, Cite, Compare, Drafted, Edge, Item, OntMetric, OntRule, Ontology, Patch, Rule, ServedState, Slot, Snapshot, State, Status, Value, Version, World } from './types';
 
 /* Turns any published ontology into the shape the three tabs draw. Every list may be missing or empty. */
 
@@ -9,7 +9,10 @@ const RULE_WHEN: Record<string, string> = { must: 'Always', guidance: 'Usually',
 const ADDING: Record<string, string> = {
   additive: 'Can be added up across any group', semi_additive_time: 'Do not add up over time', non_additive: 'Never add up. Work it out again from the totals',
 };
-const THRESHOLD = /^(.+?) is (at least|more than|at most|less than) (.*\d.*?)\.?$/i;
+/** "Annual revenue is at least A$250,000.", or the same after "Enterprise Customer where ". */
+const THRESHOLD = /^(?:.+? where )?(.+?) (?:is )?(at least|more than|greater than|over|at most|less than|under) (.*\d.*?)\.?$/i;
+const OP: Record<string, string> = { 'greater than': 'more than', over: 'more than', under: 'less than' };
+const opOf = (t: string) => OP[t.toLowerCase()] ?? t.toLowerCase();
 const PHRASES: Record<string, string> = {
   relates_to: 'relates to', related_to: 'relates to', bound_in: 'comes from', bound_to: 'comes from', extends: 'is a type of', specialized_by: 'has a type', linked_from: 'links back to', contained_in: 'is part of',
 };
@@ -25,8 +28,8 @@ const INVERSE: Record<string, string> = { places: 'placed_by', contains: 'contai
 
 export const ruleFor = (o: Ontology | undefined, id: string): { rule: OntRule; field: string; op: string; val: string } | null => {
   for (const rule of o?.rules ?? []) {
-    const m = rule.scope === 'concept' && rule.targets?.length === 1 && rule.targets[0] === id && !rule.locked ? THRESHOLD.exec(rule.statement.trim()) : null;
-    if (m) return { rule, field: m[1], op: m[2].toLowerCase(), val: m[3] };
+    const m = rule.scope === 'concept' && rule.targets?.[0] === id && !rule.targets.some((t) => t !== id && o?.concepts?.some((c) => c.id === t)) && !rule.locked ? THRESHOLD.exec(rule.statement.trim()) : null;
+    if (m) return { rule, field: m[1], op: opOf(m[2]), val: m[3] };
   }
   return null;
 };
@@ -113,6 +116,23 @@ export function liveWorld(snap: Snapshot): World {
   for (const c of concepts) {
     for (const id of new Set((c.bindings ?? []).flatMap((b) => metricsAt.get(`${b.modelId}|${b.table}`) ?? []))) { edges.push({ a: c.id, z: id, verb: 'is measured by', back: 'measures', filters: true }); need(id, c.id); }
     if (c.extends && items[c.extends]) { edges.push({ a: c.extends, z: c.id, verb: 'has a type', back: 'is a type of', filters: true }); need(c.id, c.extends); }
+  }
+  /* Measures often sit in a display-only table such as Key Measures. Those belong to the busiest fact entity of the same model. */
+  const tables = new Set(concepts.flatMap((c) => (c.bindings ?? []).map((b) => `${b.modelId}|${b.table}`))), linksOf = (id: string, out: boolean) => (o.links ?? []).filter((l) => items[l.fromConceptId ?? ''] && items[l.toConceptId ?? ''] && (l.fromConceptId === id || (!out && l.toConceptId === id))).length;
+  const facts = new Map(models.map((m) => {
+    const here = concepts.filter((c) => c.bindings?.some((b) => b.modelId === m.modelId)).map((c) => ({ c, out: linksOf(c.id, true), all: linksOf(c.id, false) })), top = here.sort((a, b) => b.out - a.out || b.all - a.all)[0];
+    /* with several entities and no links there is no telling which one is the fact, so nothing is guessed */
+    return [m.modelId, top && (top.all || here.length === 1) ? top.c : undefined];
+  }));
+  const loose = new Map<string, OntMetric[]>();
+  for (const m of metrics) {
+    if (!m.bindings?.length || m.bindings.some((b) => tables.has(`${b.modelId}|${b.table}`))) continue;
+    const fact = items[m.id].models.map((x) => facts.get(x)).find(Boolean);
+    if (fact) loose.set(fact.id, [...(loose.get(fact.id) ?? []), m]);
+  }
+  for (const [id, list] of loose) {
+    const name = items[id].name.toLowerCase(), rank = (m: OntMetric) => (m.state === 'certified' ? 0 : 2) + (m.name.toLowerCase().startsWith(name) ? 0 : 1);
+    for (const m of [...list].sort((a, b) => rank(a) - rank(b))) { edges.push({ a: id, z: m.id, verb: 'is measured by', back: 'measures', filters: true }); need(m.id, id); }
   }
   const named = new Map<string, string[]>();
   for (const m of metrics) named.set(m.name.toLowerCase(), [...(named.get(m.name.toLowerCase()) ?? []), m.id]);
@@ -201,7 +221,8 @@ export function patchesFor(w: World, s: State, changeIds: string[]): Patch[] {
     if (cid.startsWith('d_')) {
       const d = s.drafts[id], item = w.items[id];
       if (!d || !item) continue;
-      const p: Patch = { op: item.type === 'metric' ? 'update_metric' : 'update_concept', id };
+      const op = item.type === 'metric' ? 'update_metric' : 'update_concept', extra = ((d[MORE] ?? []) as string[]).map((x) => JSON.parse(x) as Patch), mine = (x: Patch) => x.op === op && x.id === id;
+      const p: Patch = Object.assign({ op, id }, ...extra.filter(mine));
       if (d.desc !== undefined) p.description = text(d.desc);
       if (d.state !== undefined) p.state = d.state;
       if (d.owner !== undefined) p.namespace = d.owner;
@@ -212,6 +233,7 @@ export function patchesFor(w: World, s: State, changeIds: string[]): Patch[] {
         const { provenance: _drop, ...rule } = hit.rule;
         out.push({ op: 'upsert_rule', rule: { ...rule, statement: `${text(d.field) ?? hit.field} is ${text(d.op) ?? hit.op} ${text(d.val) ?? hit.val}.` } });
       }
+      out.push(...extra.filter((x) => !mine(x)));
     } else if (cid.startsWith('c_')) {
       const c = w.compares.find((x) => x.key === id), v = s.dec[id]?.v;
       if (!c || !v) continue;
@@ -222,6 +244,32 @@ export function patchesFor(w: World, s: State, changeIds: string[]): Patch[] {
       const r = s.reqs.find((x) => x.word === id);
       if (r && w.items[r.to]) out.push({ op: 'add_synonym', target_kind: w.items[r.to].type === 'metric' ? 'metric' : 'concept', target_id: r.to, synonym: r.word });
     }
+  }
+  return out;
+}
+
+const SLOT_OF: Record<string, string> = { description: 'desc', state: 'state', namespace: 'owner', extends: 'parent' };
+/** The other way round: checked patches from the server -> boxes in the sentence builder. Whatever has no box is kept word for word. */
+export function draftedFrom(w: World, patches: Patch[], sel: string, unmatched: string[] = []): Drafted {
+  const out: Drafted = { items: {}, unmatched: [...unmatched] };
+  for (const p of patches) {
+    const rule = p.rule as OntRule | undefined, id = [p.id, p.target_id, ...(rule?.targets ?? [])].find((x): x is string => typeof x === 'string' && !!w.items[x]?.sentence) ?? sel, item = w.items[id];
+    if (item.locked) { out.unmatched.push(`${item.name} is protected, so only ${item.keeper} can change it`); continue; }
+    const at = (out.items[id] ??= { set: {}, more: [] }), slots = (item.sentence ?? []).filter((x): x is Slot => typeof x === 'object');
+    const fits = (key: string, v: unknown): v is string => { const slot = slots.find((x) => x.key === key); return !!slot && typeof v === 'string' && (!slot.options || slot.options.includes(v)); };
+    if (p.op === 'update_concept' || p.op === 'update_metric') {
+      const rest: Patch = { op: p.op, id };
+      for (const [k, v] of Object.entries(p)) {
+        if (k === 'op' || k === 'id' || v === null || v === undefined) continue;
+        if (SLOT_OF[k] && fits(SLOT_OF[k], v)) at.set[SLOT_OF[k]] = v; else rest[k] = v;
+      }
+      if (Object.keys(rest).length > 2) at.more.push(rest);
+      continue;
+    }
+    /* a new threshold on the same field moves the rule that is already there, so two rules never disagree */
+    const now = rule && ruleFor(w.source?.ontology, id), m = now ? THRESHOLD.exec(rule.statement.trim()) : null;
+    if (now && m && (m[1].toLowerCase() === now.field.toLowerCase() || rule.id === now.rule.id) && fits('field', now.field)) Object.assign(at.set, { field: m[1].toLowerCase() === now.field.toLowerCase() || !fits('field', m[1]) ? now.field : m[1], op: opOf(m[2]), val: m[3] });
+    else at.more.push(p);
   }
   return out;
 }

@@ -7,17 +7,12 @@ import { Badge, Icon, Strong, Suggested } from './bits';
 function NumberSlot({ slot }: { slot: Slot }) {
   const { e, s, edit } = useApp(), saved = String(e.val(s.sel, slot.key)), [typing, setTyping] = useState<string | null>(null);
   const digits = (typing ?? saved).replace(/[^\d.]/g, ''), bad = !digits || Number.isNaN(+digits);
-  const shape = () => {
-    if (!e.w.live) return [e.val(s.sel, 'field') === 'Annual revenue' ? 'A$' : '', ''];
-    const m = /^(\D*)[\d,.]+(\D*)$/.exec(String(e.base(s.sel, slot.key)));
-    return [m?.[1] ?? '', m?.[2] ?? ''];
-  };
   return (
     <input className={`txt ${bad ? 'bad' : ''}`} data-slot={slot.key} aria-label={slot.label} aria-invalid={bad} inputMode="numeric" value={typing ?? saved}
       onChange={(ev) => {
         const t = ev.target.value, n = t.replace(/[^\d.]/g, '');
         setTyping(t);
-        if (n && !Number.isNaN(+n)) { const [pre, post] = shape(); edit(slot.key, pre + (+n).toLocaleString('en-AU') + post); }
+        if (n && !Number.isNaN(+n)) edit(slot.key, e.numberLike(s.sel, slot.key, +n));
       }}
       onBlur={() => setTyping(null)} />
   );
@@ -34,6 +29,20 @@ function Sentence() {
     if (p.input === 'number') return <NumberSlot key={i} slot={p} />;
     return <input key={i} className={`txt ${p.key === 'desc' ? 'wide' : ''}`} {...a} value={String(v)} placeholder={p.key === 'desc' ? 'Say it in one plain sentence' : ''} onChange={(ev) => edit(p.key, ev.target.value)} />;
   });
+}
+
+/** Say it, see it: one plain sentence becomes the same draft you could make by hand. Runs on Enter or the button only. */
+function Describe() {
+  const { s, describe } = useApp(), [text, setText] = useState(''), said = s.said?.id === s.sel ? s.said : null, wait = said?.state === 'wait';
+  return (
+    <form className="say" id="say" onSubmit={(ev) => { ev.preventDefault(); if (!wait) describe(text); }}>
+      <input className="txt" aria-label="Describe a change" placeholder="Describe a change..." autoComplete="off" value={text} onChange={(ev) => setText(ev.target.value)} />
+      <button className="btn sm" type="submit" disabled={wait || !text.trim()}>Draft</button>
+      <div className="res" id="said" role="status">
+        {said && (said.state !== 'drafted' || s.drafts[s.sel]) && <><span className={said.state}>{wait ? <span className="spin" /> : said.state === 'drafted' && <Icon name="ok" />}{said.text}</span>{said.unmatched.length > 0 && <span className="muted">{`Not used: ${said.unmatched.join('; ')}`}</span>}</>}
+      </div>
+    </form>
+  );
 }
 
 function LiveBox() {
@@ -72,9 +81,10 @@ export function DetailPanel() {
         <div className={`sent ${draft ? 'dirty' : ''}`} id="sent">
           <h3>{t.locked ? 'Definition' : 'Change the definition'}</h3><div className="line"><Strong>{e.name(id)}</Strong><Sentence /></div>
           {t.locked && <p className="muted" style={{ marginTop: 4 }}>{`Protected. Only ${t.keeper} can change it.`}</p>}
+          {!t.locked && <Describe />}
           <div className="dft" id="dft" hidden={!draft}><span>Draft added to Publish</span><button className="btn sm" onClick={resetDraft}>Reset draft</button></div>
         </div>
-        {rules.length > 0 && <><h3>Business rules</h3><ul className="rules">{rules.map((r, i) => <li key={i}><b>{r.when}</b><span>{r.text}{r.from && <><br /><span className="bdg plain">{`From ${e.name(r.from)}`}</span></>}</span></li>)}</ul></>}
+        {rules.length > 0 && <><h3>Business rules</h3><ul className="rules">{rules.map((r, i) => <li key={i}><b>{r.when}</b><span>{r.text}{r.from && <><br /><span className="bdg plain">{`From ${e.name(r.from)}`}</span></>}{r.draft && <><br /><span className="bdg rev">Draft</span></>}</span></li>)}</ul></>}
         {t.io.length > 0 && <><h3>{t.ioTitle}</h3><dl className="io">{t.io.map(([k, v], i) => [<dt key={i}>{k}</dt>, <dd key={i + '.'} style={{ overflowWrap: 'anywhere' }}>{v + (k === 'Excludes' ? moreOut : '')}</dd>])}</dl></>}
         <h3>Also called</h3><p className="muted">{syn.join(', ') || 'No other names yet'}</p>
       </div>
