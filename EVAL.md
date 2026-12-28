@@ -28,6 +28,6 @@ Every `./eval.sh` run compiles the Rust release binary (`cargo build --release`)
 | Release binary & unit tests | `cargo test --release` | `100%` pass |
 | Plain-English doc hygiene | Zero em/en dashes in `PLAN.md`, `EVAL.md`, `README.md` | `0` dashes |
 
-## 3. Live Fabric Effectiveness & Cost Gate
+## 3. Live Fabric Effectiveness & Semantic-Model Ontology Parity Gate
 
-Offline unit tests protect correctness and payload budgets, **not** feature bloat. Real hill-climb wins are measured live against Microsoft Fabric (`bench/live_bench.py` and blinded multi-question AI bakeoffs): higher accuracy on messy/multi-model schemas, fewer LLM turns per question (`target <= 2.5`), lower median end-to-end latency (`target <= 6.5 s`), and lower token/dollar cost than naive Fabric IQ MCP. When `FABRIC_LIVE_TEST=1` is set, `./eval.sh` also verifies live Microsoft Fabric workspace discovery.
+Offline checks protect correctness, speed bars, payload budgets (`mcp_tools_bytes <= 3800`, `discover_query_bytes <= 4500`), and Semantic-Model ontology parity (business rules + live grounding, namespaces, entity inheritance, shared/typed/keyless properties, semantic relationship verbs, `< 2 ms` in-memory multi-hop graph traversal, RDF/Turtle/OWL interop, and named OneLake checkpoints). Real-world effectiveness is verified live against Microsoft Fabric (`bench/live_bench.py` and blinded multi-question AI bakeoffs): `100%` accuracy on messy/multi-model schemas, fewer LLM turns (`target <= 2.5`), lower median latency (`target <= 6.5 s`), and lower token/dollar cost than naive Fabric IQ MCP. When `FABRIC_LIVE_TEST=1` is set, `./eval.sh` also verifies live Microsoft Fabric workspace discovery.

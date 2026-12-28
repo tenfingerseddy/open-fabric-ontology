@@ -2,34 +2,32 @@
 
 GitHub: `https://github.com/tenfingerseddy/open-fabric-ontology` | Licence: MIT | Runtime: Compiled Rust Single Binary
 
-## 1. Problem
+## 1. Problem & Goal
 
-Business users want AI agents (Claude, Copilot, ChatGPT, Cursor) to pull deep, accurate data insights across all their company's live Microsoft Fabric Semantic Models. Microsoft Fabric Ontology requires maintaining a second preview TMDL item that rejects real Power Query M and Field Parameters (`HTTP 400`), strips RLS and Calculation Groups, breaks Data and Operations Agents on Semantic Models, turns `Decimal` into `null` in Graph, caps results at 200 rows, and lacks Service Principal MCP auth. Developer workbenches expose dozens of authoring tools built for model engineers, not business insights.
+Business users and AI agents (Claude, Copilot Studio, Cursor, VS Code, Foundry) need both blazing-fast live queries across Microsoft Fabric and Power BI Semantic Models AND a real enterprise ontology (shared definitions, business rules, namespaces, inheritance, semantic relationships, multi-hop graph paths, and open standards) without doubling up on TMDL or maintaining a separate preview Fabric Ontology item.
 
-## 2. One blazing-fast business-user MCP (Compiled Rust)
+**Mandate:** Pure Semantic Models, maximum performance, and **complete Semantic-Model ontology feature coverage vs stock Fabric IQ Ontology** so stock Fabric Ontology is unnecessary for Semantic Model estates.
 
-**`open-fabric-ontology`** is an open, portable OneLake ontology format plus a single compiled Rust binary (zero Python/Node/.NET install) that connects **live** to Microsoft Fabric and Power BI workspaces (zero local files) and exposes **7 sharp, read-only tools** (4 live data tools + 3 open Virtual Ontology tools) plus an optional local `--http` sidecar:
+## 2. Architecture: 1 Compiled Rust Binary + Portable OneLake Ontology
 
-1. **`discover`:** Scans live Fabric workspaces (`INFO.VIEW.*`) once in parallel into a local user-scoped `SQLite FTS5` index (`< 2 ms` search). Auto-links shared keys across models, detects parent chains, flags non-additive ratios from live DAX, and warns when two models define the same KPI differently.
-2. **`peek`:** Checks real column values, date ranges, and nulls (from user-scoped cache or bounded live queries) so AI agents stop guessing filter spellings.
-3. **`query`:** Executes structured slices (`SUMMARIZECOLUMNS` + `TREATAS` + `TOPN`) OR full read-only `EVALUATE` DAX, supporting **parallel multi-model batches** over a warm HTTP/2 pool, active relationship checks, non-additive `SUM` refusal, exact `Decimal` math, native VertiPaq RLS, in-flight dedupe, and refresh-generation caching (`< 1 ms` warm hit).
-4. **`explain`:** Single-shot parallel top-drivers breakdown, period-over-period variance attribution, non-additive guard, and plain-English "why is this blank?" diagnosis.
-5. **`ontology_search`, `ontology_resolve`, `ontology_lineage`:** Fast `< 2 ms` FTS5 search, deterministic resolution, and full provenance over an open MIT Virtual Ontology (`schemas/virtual-ontology.v1.schema.json`), with `discover --draft-ontology`, shifted-value dense-key coincidence guard, dual-axis additivity checks, and stateless Apache Ossie YAML export (`export --format ossie`).
+**`open-fabric-ontology`** exposes **7 sharp, read-only MCP tools** (4 live data tools + 3 open Virtual Ontology tools) plus a stateless Streamable HTTP MCP / REST sidecar (`--http`) and GitOps CLI:
 
-## 3. Zero-admin live auth & speed design
+1. **`discover`:** Single-call fused `INFO.VIEW.*` live scan (`-75%` API calls) into a user-scoped `SQLite FTS5` + quantized `Vector Spotlight` hybrid index (`< 2 ms`). Auto-links shared keys, detects parent chains, flags non-additive ratios, and spots cross-model KPI conflicts.
+2. **`peek`:** Real distinct values, parallel exact full-column min/max date ranges, and `CONTAINSSTRING` pushdown on large columns.
+3. **`query`:** Parallel 1-to-12 query batches over warm HTTP/2 with same-grain AND multi-filter scalar `ROW(...)` fusion, model-less certified auto-routing, cross-model `TREATAS` auto-bridging, active join checks, non-additive `SUM` refusal, exact `Decimal`, native VertiPaq RLS, and automatic inline business-rule grounding.
+4. **`explain`:** Single-call fused `UNION` top-drivers and YoY variance attribution, 1-call `ROW(...)` leave-one-out blank diagnosis with inline `valid_values`, and automatic business-rule grounding.
+5. **`ontology_search`, `ontology_resolve`, `ontology_lineage`:** `< 2 ms` FTS5 search, deterministic namespace/inheritance resolution, business rules, semantic relationship verbs, and `< 2 ms` in-memory multi-hop ontology graph traversal (reachability, shortest path, impact) over a portable OneLake/Git MIT JSON ontology (`schemas/virtual-ontology.v1.schema.json`).
 
-- **Auth:** Microsoft work-account sign-in (pre-consented first-party client, zero Azure app registration), Service Principal (`FABRIC_*`/`AZURE_*`), or existing `az login` session. Cache keys always include `(user_hash, model_id, refresh_generation)` so RLS never leaks across users.
-- **Speed:** Cuts Fabric's ~0.9 s per-call REST wire tax via local FTS5 discovery, user-scoped dimension caching, warm HTTP/2 batched queries, single-shot parallel `explain`, and tiny token payloads.
+## 3. Out of Scope (Strict)
 
-## 4. Out of scope & discipline
+- Strictly Semantic Models (VertiPaq): no Lakehouse SQL, Eventhouse KQL, Warehouse, Mirrored DB, or Fabric portal UI canvas.
+- Strictly read-only on Semantic Models: zero TMDL authoring, model mutation, or admin deploy tools.
+- Keep the 7 read-only MCP tools compact (`mcp_tools_bytes <= 3800`) while expanding ontology richness.
 
-- Strictly read-only: zero model editing, zero TMDL authoring, zero deployment or admin mutation tools.
-- Zero local CSV/PBIP file requirement.
-- **No feature sprawl:** Keep the 7 read-only MCP tools frozen. Every future change must measurably improve live accuracy on hard models, end-to-end AI latency, LLM turn count, token/dollar cost, or code simplicity.
+## 4. Milestones
 
-## 5. Milestones
-
-- **v0.1:** Compiled Rust binary with live Entra/SPN/az auth, 4 MCP tools (`discover`, `peek`, `query`, `explain`), SQLite FTS5 + refresh-keyed HTTP/2 engine, 24-check automated HTTP/2 suite, and live Fabric cold-vs-warm benchmark.
-- **v0.2 to v0.7 (Shipped):** Cross-platform Linux/macOS/Windows binaries, canonical quote/order-insensitive DAX query fusion with partial-failure isolation, live cross-model chains, 13-op type-aware filters (ISO DateTime, Boolean, flexible JSON coercion), parallel YoY variance + leave-one-out explain, cached Hybrid FTS5 + Vector Spotlight (`1.1 ms` across 50 models / 1,500 fields, `-66%` to `-82%` schema pruning, trigram typo healing), open Virtual Ontology v1 (`--draft-ontology`, `--ontology`, `--http`, 3 ontology tools, Ossie + Spotlight export), and `106 / 106` release checks.
-- **v0.8 to v0.9 (Shipped):** Full MCP 2025/2026 spec parity (`readOnlyHint` tool annotations on all 7 tools, stateless Streamable HTTP `POST /mcp` with OBO Bearer RLS isolation, typed `structuredContent`, `refresh_gen` freshness receipts), per-user OBO auto-drafted ontology isolation, automatic stale-cache eviction & revoked model pruning, FTS5 stopword filtering, percent-encoded pagination tokens, symmetric row-key collision handling, bounded enterprise discovery concurrency (`buffer_unordered(8)`), and `122 / 122` release checks.
-- **v1.0 to v1.4 (Shipped):** Renamed project, crate, CLI, and public repo to **`open-fabric-ontology`**, shipped shared portable OneLake & HTTPS Virtual Ontology (`--ontology onelake://...`, `--ontology https://...`, `discover --publish-ontology`, GitOps `validate`/`diff`/`plan --max-risk`/`publish`/`rollback` with blast radius, `locked` certified IDs, and `plan_sha256` receipts, `POST /v1/ontology/publish`, `POST /v1/ontology/rollback`), ontology-governed model auto-routing in `query` & `explain`, ontology-powered auto-bridging in `cross_model_filter` (`safe_treatas` vs `steward_only`), `ETag` `304` caching, ADLS Gen2 3-step atomic writes, bounded `429`/timeout retries, metadata-only guardrails, and `155 / 155` release checks.
+- **v0.1 to v1.4.26 (Shipped):** Single-binary Rust MCP + `--http` OBO sidecar, shared portable OneLake/HTTPS ontology (`ETag` 304, atomic ADLS Gen2 writes, `rollback`), GitOps `validate`/`diff`/`plan --max-risk`/`publish` (`locked` IDs, `plan_sha256`), Vector Spotlight, single-call fused `INFO.VIEW.*` discovery (`-75%` calls), single-call fused `explain` (`-80%` to `-90%` calls), parallel high-cardinality `peek`, 1-call blank LOO, multi-filter scalar `ROW` batch fusion (`194 ms` cold / `1.9 ms` warm), Windows/multi-tenant `AZURE_CONFIG_DIR` isolation, and `14/14` live AI bakeoff (`2.32x` faster, `-45%` turns, `-27%` cost vs 2-tool IQ baseline).
+- **v1.5 (Next - Business Rules & Live Grounding):** First-class natural-language `rules[]` scoped to concepts/metrics/links/models/namespaces, indexed in `ontology_search`, attached in `ontology_resolve`/`ontology_lineage`, protected by `validate`/`diff`/`plan`/`locked`, and surfaced automatically as `applicable_rules` in `query` and `explain`.
+- **v1.6 (Rich Entity Modeling):** `namespaces[]`, entity inheritance (`extends` with cycle validation and inherited properties/rules), `sharedProperties[]`, typed `properties[]`, and `keyless` entity types on `concepts`, with auto-drafted visible column properties.
+- **v1.7 (Semantic Relationships & In-Memory Graph):** Named semantic relationship verbs (`places`, `belongs_to`, `supplies`) across both intra-model and cross-model links (including join-table-free links), plus `< 2 ms` in-memory multi-hop graph traversal (reachability, shortest path, impact graph) in `ontology_lineage` without materializing a separate Fabric Graph item.
+- **v1.8 (Standards Interop & Named Checkpoints):** W3C RDF / Turtle (`.ttl`) and OWL export + import (with preserved/adjusted/unsupported migration report) alongside Apache Ossie YAML, plus named OneLake version checkpoints (`name`, `note`, `creator`) with restore by checkpoint name.
