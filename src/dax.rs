@@ -806,6 +806,40 @@ pub fn build_blank_loo_dax(
     Ok(format!("EVALUATE ROW({})", cols.join(", ")))
 }
 
+/// Build a single-call `EVALUATE ROW(...)` DAX query that fuses 2..12 ungrouped scalar queries
+/// with DIFFERENT filters on the same model into 1 Power BI `executeQueries` HTTP call
+/// (e.g. comparing Q1 vs Q2 vs Q3 vs Q4 or 6 regions in 1 call instead of 6).
+pub fn build_fused_scalar_batch_dax(
+    schema: &ModelSchema,
+    slots: &[(&[String], &[FilterSpec])],
+) -> Result<String> {
+    if slots.len() < 2 {
+        bail!("Scalar batch fusion requires at least 2 slots.");
+    }
+    let mut cols: Vec<String> = Vec::new();
+    for (si, (measures, filters)) in slots.iter().enumerate() {
+        let mut f_exprs: Vec<String> = Vec::new();
+        for f in *filters {
+            if let Some(expr) = build_filter_expr(schema, f)? {
+                f_exprs.push(expr);
+            }
+        }
+        let f_join = f_exprs.join(", ");
+        for (mi, m) in measures.iter().enumerate() {
+            let expr = if f_join.is_empty() {
+                format!("[{m}]")
+            } else {
+                format!("CALCULATE([{m}], {f_join})")
+            };
+            cols.push(format!("\"__s{si}_m{mi}\", {expr}"));
+        }
+    }
+    if cols.is_empty() {
+        bail!("Scalar batch fusion requires at least one measure.");
+    }
+    Ok(format!("EVALUATE ROW({})", cols.join(", ")))
+}
+
 /// Detect shared join keys across live models automatically (zero config).
 pub fn discover_shared_keys(models: &[ModelSchema]) -> BTreeMap<String, Vec<String>> {
     let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();

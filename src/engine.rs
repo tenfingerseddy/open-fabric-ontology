@@ -1768,11 +1768,216 @@ impl RouterEngine {
             }
         }
 
+        // Group remaining ungrouped scalar queries with DIFFERENT filters on the same model
+        // so e.g. 6 regional or yearly KPI comparisons fuse into 1 `EVALUATE ROW(...)` HTTP call!
+        let mut scalar_by_model: std::collections::BTreeMap<String, Vec<(usize, SingleQuerySpec)>> =
+            std::collections::BTreeMap::new();
+        let mut true_singles: Vec<(usize, SingleQuerySpec)> = Vec::new();
+        for (idx, spec) in singles {
+            let eligible = spec.dax.is_none()
+                && !spec.measures.is_empty()
+                && spec.group_by.is_empty()
+                && spec.top.is_none()
+                && spec.cross_model_filter.is_none();
+            if eligible {
+                let m_needle = spec.model.trim().to_lowercase();
+                let schema_opt = all_models.iter().find(|m| {
+                    m.model_name.to_lowercase() == m_needle || m.model_id.to_lowercase() == m_needle
+                });
+                if let Some(schema) = schema_opt {
+                    let all_measures_ok = spec.measures.iter().all(|mn| {
+                        schema
+                            .measures
+                            .iter()
+                            .any(|m| m.name.eq_ignore_ascii_case(mn))
+                    });
+                    let all_filters_ok = spec
+                        .filters
+                        .iter()
+                        .all(|f| resolve_column_spec(schema, &f.column).is_ok());
+                    if all_measures_ok && all_filters_ok {
+                        scalar_by_model
+                            .entry(schema.model_id.clone())
+                            .or_default()
+                            .push((idx, spec));
+                        continue;
+                    }
+                }
+            }
+            true_singles.push((idx, spec));
+        }
+
+        let mut scalar_fused_groups: Vec<(ModelSchema, Vec<(usize, SingleQuerySpec)>)> = Vec::new();
+        for (mid, mut g) in scalar_by_model {
+            if g.len() >= 2 {
+                if let Some(schema) = all_models.iter().find(|m| m.model_id == mid).cloned() {
+                    scalar_fused_groups.push((schema, g));
+                    continue;
+                }
+            }
+            true_singles.append(&mut g);
+        }
+
         let conflicts_ref = &conflicts;
         let routed_ref = &routed_by_idx;
-        let single_futs = singles.into_iter().map(|(idx, spec)| async move {
+        let single_futs = true_singles.into_iter().map(|(idx, spec)| async move {
             let via = routed_ref.get(&idx).cloned();
             (0usize, vec![(idx, self.run_one_query(spec, conflicts_ref, via).await)])
+        });
+        let scalar_fused_futs = scalar_fused_groups.into_iter().map(|(schema, group)| async move {
+            let group_len = group.len();
+            let slot_refs: Vec<(&[String], &[FilterSpec])> = group
+                .iter()
+                .map(|(_, s)| (s.measures.as_slice(), s.filters.as_slice()))
+                .collect();
+            let dax_res = crate::dax::build_fused_scalar_batch_dax(&schema, &slot_refs);
+            let user_hash_res = self.fabric.auth().user_hash().await;
+            let (dax, user_hash) = match (dax_res, user_hash_res) {
+                (Ok(d), Ok(u)) => (d, u),
+                _ => {
+                    let fb = group.into_iter().map(|(idx, orig)| async move {
+                        let via = routed_ref.get(&idx).cloned();
+                        (idx, self.run_one_query(orig, conflicts_ref, via).await)
+                    });
+                    return (0usize, join_all(fb).await);
+                }
+            };
+            let dax_hash = sha256_hex(&dax);
+            let (rows_opt, from_cache) = if let Some(cached) = self.cache.get_query_rows(
+                &user_hash,
+                &schema.model_id,
+                &schema.refresh_gen,
+                &dax_hash,
+            ) {
+                (Some(cached), true)
+            } else if let Ok(fetched) = self
+                .fabric
+                .execute_dax(&schema.workspace_id, &schema.model_id, &dax)
+                .await
+            {
+                (Some(fetched), false)
+            } else {
+                (None, false)
+            };
+            let valid_row = rows_opt
+                .as_ref()
+                .and_then(|rs| rs.first())
+                .filter(|row| find_dax_col(row, "__s0_m0").is_some())
+                .cloned();
+            let Some(row) = valid_row else {
+                // Server did not return expected `__s0_m0` columns (or errored): isolate via parallel fallback
+                let fb = group.into_iter().map(|(idx, orig)| async move {
+                    let via = routed_ref.get(&idx).cloned();
+                    (idx, self.run_one_query(orig, conflicts_ref, via).await)
+                });
+                return (0usize, join_all(fb).await);
+            };
+            if !from_cache {
+                if let Some(ref rs) = rows_opt {
+                    let _ = self.cache.put_query_rows(
+                        &user_hash,
+                        &schema.model_id,
+                        &schema.refresh_gen,
+                        &dax_hash,
+                        rs,
+                    );
+                }
+            }
+
+            let dep_warn = self
+                .ontology_model_status(&schema.model_id)
+                .await
+                .filter(|s| s == "deprecated")
+                .map(|_| {
+                    format!(
+                        "Model '{}' is marked deprecated in the Virtual Ontology; prefer a certified model if available.",
+                        schema.model_name
+                    )
+                });
+
+            let mut out_slots: Vec<(usize, Value)> = Vec::with_capacity(group_len);
+            let mut blank_fallbacks: Vec<(usize, SingleQuerySpec)> = Vec::new();
+            let mut fused_ok_slots = 0usize;
+
+            for (si, (idx, orig)) in group.into_iter().enumerate() {
+                let mut row_obj = Map::new();
+                let mut all_null = true;
+                for (mi, m) in orig.measures.iter().enumerate() {
+                    let val = find_dax_col(&row, &format!("__s{si}_m{mi}")).unwrap_or(Value::Null);
+                    if !val.is_null() {
+                        all_null = false;
+                    }
+                    row_obj.insert(m.clone(), val);
+                }
+                // Preserve cold-cache filter auto-healing & valid_values hints on blank filtered slots!
+                if all_null && !orig.filters.is_empty() {
+                    blank_fallbacks.push((idx, orig));
+                    continue;
+                }
+                let mut warnings: Vec<String> = Vec::new();
+                if let Some(ref dw) = dep_warn {
+                    warnings.push(dw.clone());
+                }
+                let fcols: Vec<String> = orig.filters.iter().map(|f| f.column.clone()).collect();
+                warnings.extend(check_reachability(&schema, &orig.measures, &fcols));
+                for c in conflicts_ref {
+                    if orig
+                        .measures
+                        .iter()
+                        .any(|m| m.eq_ignore_ascii_case(&c.measure_name))
+                    {
+                        warnings.push(format!(
+                            "KPI conflict: '{}' has different formulas across {} models.",
+                            c.measure_name,
+                            c.definitions.len()
+                        ));
+                    }
+                }
+                let (_, stmt) = build_structured_dax(
+                    &schema,
+                    &orig.measures,
+                    &[],
+                    &orig.filters,
+                    None,
+                    None,
+                    true,
+                    1,
+                )
+                .unwrap_or_else(|_| (String::new(), format!("Shows {}.", orig.measures.join(", "))));
+                let mut proj = json!({
+                    "ok": true,
+                    "blocked": false,
+                    "model": schema.model_name,
+                    "workspace": schema.workspace_name,
+                    "refresh_gen": schema.refresh_gen,
+                    "statement": stmt,
+                    "dax": dax,
+                    "cached": from_cache,
+                    "deduped": false,
+                    "row_count": 1,
+                    "rows": [Value::Object(row_obj)],
+                    "resolved_filters": [],
+                    "resolved_measures": [],
+                    "warnings": warnings,
+                    "fused": true,
+                    "fused_count": group_len,
+                    "elapsed_ms": elapsed_ms(t0),
+                });
+                if let Some(via) = routed_ref.get(&idx) {
+                    proj["routed_model_via"] = json!(via);
+                }
+                fused_ok_slots += 1;
+                out_slots.push((idx, proj));
+            }
+
+            if !blank_fallbacks.is_empty() {
+                let fb = blank_fallbacks.into_iter().map(|(idx, orig)| async move {
+                    let via = routed_ref.get(&idx).cloned();
+                    (idx, self.run_one_query(orig, conflicts_ref, via).await)
+                });
+                out_slots.extend(join_all(fb).await);
+            }
+            (fused_ok_slots.saturating_sub(1), out_slots)
         });
         let fused_futs = fused_groups.into_iter().map(|group| async move {
             let group_len = group.len();
@@ -1868,10 +2073,14 @@ impl RouterEngine {
             (group_len.saturating_sub(1), projected_slots)
         });
 
-        let (single_out, fused_out) = tokio::join!(join_all(single_futs), join_all(fused_futs));
+        let (single_out, scalar_out, fused_out) = tokio::join!(
+            join_all(single_futs),
+            join_all(scalar_fused_futs),
+            join_all(fused_futs)
+        );
         let mut results = vec![Value::Null; n];
         let mut fused_calls_saved = 0usize;
-        for (saved, batch) in single_out.into_iter().chain(fused_out) {
+        for (saved, batch) in single_out.into_iter().chain(scalar_out).chain(fused_out) {
             fused_calls_saved += saved;
             for (idx, val) in batch {
                 results[idx] = val;

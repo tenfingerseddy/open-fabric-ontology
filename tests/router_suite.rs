@@ -6252,4 +6252,147 @@ async fn regression_live_discover_and_explain_hardening() {
     assert_eq!(blk_res["culprit_filters"][0]["restored_value"], 450.0);
     assert_eq!(blk_res["culprit_filters"][0]["valid_values"], serde_json::json!(["North", "South"]));
     b_srv.abort();
+
+    // 45. Multi-filter scalar batch fusion: 4 ungrouped queries with DIFFERENT filters on the same
+    // model fuse into 1 `EVALUATE ROW(...)` HTTP call cold (0 warm, fused_calls_saved = 3),
+    // while keeping partial-failure typo slots isolated cleanly!
+    let sf_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let sf_calls_srv = sf_calls.clone();
+    let sf_router = axum::Router::new()
+        .route(
+            "/v1/workspaces",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "value": [{ "id": "ws-sf", "displayName": "ScalarFuseWS" }]
+                }))
+            }),
+        )
+        .route(
+            "/v1/workspaces/ws-sf/semanticModels",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "value": [{ "id": "sm-sf", "displayName": "ScalarSales" }]
+                }))
+            }),
+        )
+        .route(
+            "/v1.0/myorg/groups/ws-sf/datasets/sm-sf/refreshes",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({ "value": [{ "endTime": "2026-12-28T12:00:00Z" }] }))
+            }),
+        )
+        .route(
+            "/v1.0/myorg/groups/ws-sf/datasets/sm-sf/executeQueries",
+            axum::routing::post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let c = sf_calls_srv.clone();
+                    async move {
+                        let q = body["queries"][0]["query"].as_str().unwrap_or("");
+                        if q.contains("INFO.VIEW.TABLES()") {
+                            return axum::Json(serde_json::json!({
+                                "results": [{
+                                    "tables": [{
+                                        "rows": [
+                                            {"[K]":"T","[A]":"Sales","[B]":"","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                            {"[K]":"T","[A]":"Date","[B]":"","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                            {"[K]":"T","[A]":"Store","[B]":"","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                            {"[K]":"C","[A]":"Sales","[B]":"DateKey","[C]":"Int64","[D]":"","[E]":"1","[F]":"0","[G]":""},
+                                            {"[K]":"C","[A]":"Sales","[B]":"StoreKey","[C]":"Int64","[D]":"","[E]":"1","[F]":"0","[G]":""},
+                                            {"[K]":"C","[A]":"Date","[B]":"DateKey","[C]":"Int64","[D]":"","[E]":"0","[F]":"1","[G]":""},
+                                            {"[K]":"C","[A]":"Date","[B]":"Year","[C]":"Int64","[D]":"","[E]":"0","[F]":"0","[G]":""},
+                                            {"[K]":"C","[A]":"Store","[B]":"StoreKey","[C]":"Int64","[D]":"","[E]":"0","[F]":"1","[G]":""},
+                                            {"[K]":"C","[A]":"Store","[B]":"Region","[C]":"String","[D]":"","[E]":"0","[F]":"0","[G]":""},
+                                            {"[K]":"M","[A]":"Sales","[B]":"Revenue","[C]":"SUM(Sales[Amt])","[D]":"$#,0","[E]":"","[F]":"","[G]":"0"},
+                                            {"[K]":"R","[A]":"Sales","[B]":"DateKey","[C]":"Date","[D]":"DateKey","[E]":"1","[F]":"OneDirection","[G]":""},
+                                            {"[K]":"R","[A]":"Sales","[B]":"StoreKey","[C]":"Store","[D]":"StoreKey","[E]":"1","[F]":"OneDirection","[G]":""}
+                                        ]
+                                    }]
+                                }]
+                            }));
+                        }
+                        c.fetch_add(1, AtomicOrdering::SeqCst);
+                        assert!(
+                            q.contains("\"__s0_m0\"")
+                                && q.contains("\"__s1_m0\"")
+                                && q.contains("\"__s2_m0\"")
+                                && q.contains("\"__s3_m0\""),
+                            "expected 4-slot fused scalar ROW DAX, got: {q}"
+                        );
+                        axum::Json(serde_json::json!({
+                            "results": [{
+                                "tables": [{
+                                    "rows": [{
+                                        "[__s0_m0]": 100.0,
+                                        "[__s1_m0]": 140.0,
+                                        "[__s2_m0]": 80.0,
+                                        "[__s3_m0]": 60.0
+                                    }]
+                                }]
+                            }]
+                        }))
+                    }
+                },
+            ),
+        );
+    let sf_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sf_addr = sf_listener.local_addr().unwrap();
+    let sf_srv = tokio::spawn(async move {
+        let _ = axum::serve(sf_listener, sf_router).await;
+    });
+    let sf_http = FabricClient::build_http_client().unwrap();
+    let sf_client = FabricClient::with_bases(
+        sf_http.clone(),
+        AuthProvider::with_static_token(sf_http, "tok-sf", "user-sf"),
+        &format!("http://{sf_addr}/v1"),
+        &format!("http://{sf_addr}/v1.0/myorg"),
+    );
+    let sf_tmp = tempfile::tempdir().unwrap();
+    let sf_cache = std::sync::Arc::new(LocalCache::open(&sf_tmp.path().join("sf.db")).unwrap());
+    let sf_eng = RouterEngine::new(sf_client, sf_cache, Some("ScalarFuseWS".into()));
+    sf_eng.discover(None, None, true).await.unwrap();
+
+    let sf_specs = vec![
+        SingleQuerySpec {
+            model: "ScalarSales".into(),
+            measures: vec!["Revenue".into()],
+            filters: vec![FilterSpec { column: "Date[Year]".into(), values: vec!["2024".into()], op: "is".into() }],
+            ..Default::default()
+        },
+        SingleQuerySpec {
+            model: "ScalarSales".into(),
+            measures: vec!["Revenue".into()],
+            filters: vec![FilterSpec { column: "Date[Year]".into(), values: vec!["2025".into()], op: "is".into() }],
+            ..Default::default()
+        },
+        SingleQuerySpec {
+            model: "ScalarSales".into(),
+            measures: vec!["Revenue".into()],
+            filters: vec![FilterSpec { column: "Store[Region]".into(), values: vec!["North".into()], op: "is".into() }],
+            ..Default::default()
+        },
+        SingleQuerySpec {
+            model: "ScalarSales".into(),
+            measures: vec!["Revenue".into()],
+            filters: vec![FilterSpec { column: "Store[Region]".into(), values: vec!["South".into()], op: "is".into() }],
+            ..Default::default()
+        },
+        // 5th slot has a typo: must stay isolated and fail cleanly without breaking the 4 valid fused slots!
+        SingleQuerySpec {
+            model: "ScalarSales".into(),
+            measures: vec!["RevenuTypo".into()],
+            ..Default::default()
+        },
+    ];
+    let sf_res = sf_eng.query_batch(sf_specs.clone()).await.unwrap();
+    assert_eq!(sf_calls.load(AtomicOrdering::SeqCst), 1, "4 valid multi-filter scalar slots must fuse into 1 HTTP call");
+    assert_eq!(sf_res["fused_calls_saved"], 3);
+    assert_eq!(sf_res["results"][0]["rows"][0]["Revenue"], 100.0);
+    assert_eq!(sf_res["results"][1]["rows"][0]["Revenue"], 140.0);
+    assert_eq!(sf_res["results"][2]["rows"][0]["Revenue"], 80.0);
+    assert_eq!(sf_res["results"][3]["rows"][0]["Revenue"], 60.0);
+    assert_eq!(sf_res["results"][4]["ok"], false, "typo slot must fail cleanly without poisoning valid fused slots");
+    // Warm re-run: 0 additional HTTP calls!
+    let _ = sf_eng.query_batch(sf_specs).await.unwrap();
+    assert_eq!(sf_calls.load(AtomicOrdering::SeqCst), 1, "warm multi-filter scalar batch must use 0 HTTP calls");
+    sf_srv.abort();
 }
