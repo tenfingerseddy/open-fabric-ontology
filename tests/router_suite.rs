@@ -8469,13 +8469,19 @@ async fn regression_live_discover_and_explain_hardening() {
         .collect();
     assert_eq!(
         auto_intra_links.len(),
-        1,
-        "48c: active FactOrders->DimCustomer auto-drafted once (deduped, inactive skipped); got: {auto_intra_links:?}"
+        3,
+        "48c: all 3 active star-schema relationships auto-drafted once each (deduped, inactive skipped); got: {auto_intra_links:?}"
     );
-    assert!(auto_intra_links[0].join_table_free);
-    assert_eq!(auto_intra_links[0].join_safety, "safe_treatas");
-    assert!(auto_intra_links[0].predicate.is_some());
-    assert_eq!(auto_intra_links[0].to_concept_id.as_deref(), Some("concept.customer"));
+    let orders_cust = auto_intra_links
+        .iter()
+        .find(|l| l.from.table == "FactOrders" && l.to.table == "DimCustomer")
+        .expect("48c: FactOrders->DimCustomer intra-model link present");
+    assert!(orders_cust.join_table_free);
+    assert_eq!(orders_cust.join_safety, "safe_treatas");
+    assert_eq!(orders_cust.predicate.as_deref(), Some("belongs_to"));
+    assert_eq!(orders_cust.inverse_predicate.as_deref(), Some("places"));
+    assert_eq!(orders_cust.from_concept_id.as_deref(), Some("concept.orders"));
+    assert_eq!(orders_cust.to_concept_id.as_deref(), Some("concept.customer"));
 
     // Cap test: 90 active relationships on a single model cap cleanly at <= 64 intra-model links
     for i in 0..90 {
@@ -10299,4 +10305,143 @@ async fn check_50_app_api_exact_draft_and_embedded_ui() {
 
     guarded_handle.abort();
     server_handle.abort();
+}
+
+#[test]
+fn check_51_star_schema_entity_and_semantic_verb_auto_drafting() {
+    use open_fabric_ontology::fabric::{ColumnMeta, MeasureMeta, ModelSchema, RelationshipMeta, TableMeta};
+    use open_fabric_ontology::ontology::OntologyGraph;
+
+    let tbl = |name: &str, is_hidden: bool| TableMeta {
+        name: name.into(),
+        description: String::new(),
+        is_hidden,
+    };
+    let col = |table: &str, name: &str, data_type: &str, is_hidden: bool| ColumnMeta {
+        table: table.into(),
+        name: name.into(),
+        data_type: data_type.into(),
+        is_hidden,
+        is_key: false,
+        description: String::new(),
+    };
+    let rel = |ft: &str, fc: &str, tt: &str, tc: &str, active: bool| RelationshipMeta {
+        from_table: ft.into(),
+        from_column: fc.into(),
+        to_table: tt.into(),
+        to_column: tc.into(),
+        is_active: active,
+        cross_filtering: "OneDirection".into(),
+    };
+
+    let single_model = ModelSchema {
+        workspace_id: "ws-retail".into(),
+        workspace_name: "Retail Prod".into(),
+        model_id: "m-contoso".into(),
+        model_name: "Contoso".into(),
+        refresh_gen: "2026-12-29T00:00:00Z".into(),
+        tables: vec![
+            tbl("FactSales", false),
+            tbl("DimCustomer", false),
+            tbl("DimProduct", false),
+            tbl("Store", false),
+            tbl("Date", false),
+            tbl("LocalDateTable_1234", true),
+            tbl("Key Measures", false),
+        ],
+        columns: vec![
+            // Power BI best practice: all raw columns on the fact table are hidden (`is_hidden = true`)
+            col("FactSales", "SalesOrderKey", "Int64", true),
+            col("FactSales", "CustomerKey", "Int64", true),
+            col("FactSales", "ProductKey", "Int64", true),
+            col("FactSales", "StoreKey", "Int64", true),
+            col("FactSales", "OrderDate", "DateTime", true),
+            col("DimCustomer", "CustomerKey", "Int64", false),
+            col("DimCustomer", "CustomerName", "String", false),
+            col("DimCustomer", "Continent", "String", false),
+            col("DimProduct", "ProductKey", "Int64", false),
+            col("DimProduct", "ProductName", "String", false),
+            col("DimProduct", "Category", "String", false),
+            col("Store", "StoreKey", "Int64", false),
+            col("Store", "StoreName", "String", false),
+            col("Date", "Date", "DateTime", false),
+            col("Date", "Year", "Int64", false),
+            col("LocalDateTable_1234", "Date", "DateTime", true),
+            col("Key Measures", "Dummy", "String", true),
+        ],
+        measures: vec![MeasureMeta {
+            table: "FactSales".into(),
+            name: "Sales Amount".into(),
+            expression: "SUM(FactSales[NetPrice])".into(),
+            description: "Total net sales amount.".into(),
+            display_folder: String::new(),
+            format_string: "#,0.00".into(),
+            is_hidden: false,
+            additive: true,
+        }],
+        relationships: vec![
+            rel("FactSales", "CustomerKey", "DimCustomer", "CustomerKey", true),
+            rel("FactSales", "ProductKey", "DimProduct", "ProductKey", true),
+            rel("FactSales", "StoreKey", "Store", "StoreKey", true),
+            rel("FactSales", "OrderDate", "Date", "Date", true),
+            rel("FactSales", "OrderDate", "LocalDateTable_1234", "Date", true),
+        ],
+    };
+
+    let (ont, _gaps) = draft_from_models(&[single_model], None);
+    let val = validate_ontology(&ont);
+    assert!(val.ok, "51a: single-model star-schema draft validates cleanly: {:?}", val.errors);
+
+    // 51a: Clean business concepts auto-drafted (Dim/Fact stripped, technical/measure-only tables skipped)
+    let cnames: Vec<&str> = ont.concepts.iter().map(|c| c.name.as_str()).collect();
+    for expected in ["Customer", "Product", "Store", "Date", "Sales"] {
+        assert!(
+            cnames.contains(&expected),
+            "51a: expected star-schema concept '{expected}' in {:?}",
+            cnames
+        );
+    }
+    assert!(
+        !ont.concepts.iter().any(|c| c.name.to_lowercase().contains("localdatetable") || c.name.to_lowercase().contains("key measures")),
+        "51a: technical and measure-only tables must be skipped: {:?}",
+        cnames
+    );
+    let cust = ont.concepts.iter().find(|c| c.name == "Customer").unwrap();
+    assert!(
+        cust.synonyms.iter().any(|s| s == "DimCustomer"),
+        "51b: raw DimCustomer table name preserved as synonym: {:?}",
+        cust.synonyms
+    );
+    assert!(
+        cust.properties.iter().any(|p| p.name == "Continent"),
+        "51b: visible dimension columns auto-drafted as typed properties"
+    );
+
+    // 51c: Semantic intra-model verbs drafted cleanly for every active star-schema join
+    assert_eq!(ont.links.len(), 4, "51c: expected 4 active star-schema links, got {}", ont.links.len());
+    let find_link = |to_name: &str| {
+        ont.links
+            .iter()
+            .find(|l| l.to.table.eq_ignore_ascii_case(to_name))
+            .unwrap()
+    };
+    assert_eq!(find_link("DimCustomer").predicate.as_deref(), Some("belongs_to"));
+    assert_eq!(find_link("DimCustomer").inverse_predicate.as_deref(), Some("places"));
+    assert_eq!(find_link("DimProduct").predicate.as_deref(), Some("includes"));
+    assert_eq!(find_link("DimProduct").inverse_predicate.as_deref(), Some("included_in"));
+    assert_eq!(find_link("Store").predicate.as_deref(), Some("sold_at"));
+    assert_eq!(find_link("Store").inverse_predicate.as_deref(), Some("sells"));
+    assert_eq!(find_link("Date").predicate.as_deref(), Some("recorded_on"));
+    assert_eq!(find_link("Date").inverse_predicate.as_deref(), Some("dates"));
+
+    // 51d: Sub-millisecond multi-hop graph path works immediately on auto-drafted single-model ontology
+    let graph = OntologyGraph::build(&ont);
+    let path = graph.shortest_path(&ont, "concept.customer", "concept.product", 4);
+    assert_eq!(
+        path["reachable"], true,
+        "51d: Customer -> Sales -> Product 2-hop path must exist immediately on auto-draft: {path}"
+    );
+    assert_eq!(path["hops"], 2, "51d: expected 2-hop Customer -> Sales -> Product path: {path}");
+    assert_eq!(path["path"][0]["predicate"], "places");
+    assert_eq!(path["path"][1]["predicate"], "includes");
 }

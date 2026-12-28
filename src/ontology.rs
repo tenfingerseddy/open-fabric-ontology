@@ -875,6 +875,306 @@ pub fn draft_from_models(
         }
     }
 
+    // Auto-draft star-schema business entities for active-relationship tables not yet bound
+    // to any concept (so single-model and non-overlapping multi-model workspaces like Contoso
+    // immediately surface rich business entities, typed properties, and connected semantic links
+    // on Turn 1 without manual ontology authoring).
+    const MAX_STAR_CONCEPTS_PER_MODEL: usize = 32;
+    let mut bound_model_tables: HashSet<(String, String)> = HashSet::new();
+    let mut concept_idx_by_slug: HashMap<String, usize> = HashMap::new();
+    for (idx, c) in concepts_out.iter().enumerate() {
+        concept_idx_by_slug.entry(slug(&c.name)).or_insert(idx);
+        for b in &c.bindings {
+            bound_model_tables.insert((b.model_id.to_lowercase(), b.table.to_lowercase()));
+        }
+    }
+    let clean_table_concept_name = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        let stripped = trimmed
+            .strip_prefix("Dim_")
+            .or_else(|| trimmed.strip_prefix("dim_"))
+            .or_else(|| trimmed.strip_prefix("Dim "))
+            .or_else(|| trimmed.strip_prefix("Fact_"))
+            .or_else(|| trimmed.strip_prefix("fact_"))
+            .or_else(|| trimmed.strip_prefix("Fact "))
+            .or_else(|| trimmed.strip_prefix("vw_"))
+            .or_else(|| trimmed.strip_prefix("VW_"))
+            .or_else(|| trimmed.strip_prefix("tbl_"))
+            .or_else(|| trimmed.strip_prefix("TBL_"))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("Dim")
+                    .filter(|rest| rest.chars().next().map(|c| c.is_uppercase()).unwrap_or(false))
+            })
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("Fact")
+                    .filter(|rest| rest.chars().next().map(|c| c.is_uppercase()).unwrap_or(false))
+            })
+            .unwrap_or(trimmed)
+            .trim();
+        let cleaned = if stripped.is_empty() { trimmed } else { stripped };
+        cleaned.replace('_', " ")
+    };
+    let is_technical_table = |raw: &str| -> bool {
+        let lower = raw.trim().to_lowercase();
+        lower.is_empty()
+            || lower.starts_with("localdatetable_")
+            || lower.starts_with("datetabletemplate_")
+            || lower.starts_with('_')
+            || lower.contains("calcgroup")
+            || lower.contains("calculation group")
+    };
+    struct StarTableEntry<'a> {
+        model: &'a ModelSchema,
+        table: String,
+        clean_name: String,
+        key_column: String,
+        key_type: String,
+        label_column: Option<String>,
+        parent_column: Option<String>,
+    }
+    let mut star_groups: BTreeMap<String, Vec<StarTableEntry<'_>>> = BTreeMap::new();
+    for m in live_models {
+        let mut in_deg: HashMap<String, usize> = HashMap::new();
+        let mut out_deg: HashMap<String, usize> = HashMap::new();
+        let mut to_key_col: HashMap<String, String> = HashMap::new();
+        let mut from_key_col: HashMap<String, String> = HashMap::new();
+        let mut canonical_name: HashMap<String, String> = HashMap::new();
+        for r in &m.relationships {
+            if !r.is_active
+                || r.from_table.trim().is_empty()
+                || r.to_table.trim().is_empty()
+                || (r.from_table.eq_ignore_ascii_case(&r.to_table)
+                    && r.from_column.eq_ignore_ascii_case(&r.to_column))
+            {
+                continue;
+            }
+            let fl = r.from_table.to_lowercase();
+            let tl = r.to_table.to_lowercase();
+            *out_deg.entry(fl.clone()).or_insert(0) += 1;
+            *in_deg.entry(tl.clone()).or_insert(0) += 1;
+            canonical_name.entry(fl.clone()).or_insert_with(|| r.from_table.clone());
+            canonical_name.entry(tl.clone()).or_insert_with(|| r.to_table.clone());
+            if !r.to_column.trim().is_empty() {
+                to_key_col.entry(tl).or_insert_with(|| r.to_column.clone());
+            }
+            if !r.from_column.trim().is_empty() {
+                from_key_col.entry(fl).or_insert_with(|| r.from_column.clone());
+            }
+        }
+        let mut ranked_tables: Vec<(usize, usize, String, String)> = canonical_name
+            .into_iter()
+            .filter(|(tl, orig)| {
+                !is_technical_table(orig)
+                    && !bound_model_tables.contains(&(m.model_id.to_lowercase(), tl.clone()))
+            })
+            .map(|(tl, orig)| {
+                (
+                    *in_deg.get(&tl).unwrap_or(&0),
+                    *out_deg.get(&tl).unwrap_or(&0),
+                    tl,
+                    orig,
+                )
+            })
+            .collect();
+        ranked_tables.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let mut drafted_tables = 0usize;
+        for (_, _, tl, table) in ranked_tables {
+            if drafted_tables >= MAX_STAR_CONCEPTS_PER_MODEL {
+                break;
+            }
+            let table_cols: Vec<&crate::fabric::ColumnMeta> = m
+                .columns
+                .iter()
+                .filter(|c| c.table.eq_ignore_ascii_case(&table))
+                .collect();
+            let table_has_measures = m
+                .measures
+                .iter()
+                .any(|mea| mea.table.eq_ignore_ascii_case(&table));
+            let is_active_fact = *out_deg.get(&tl).unwrap_or(&0) > 0;
+            if table_cols.is_empty()
+                || (table_cols.iter().all(|c| c.is_hidden)
+                    && !table_has_measures
+                    && !is_active_fact)
+            {
+                continue;
+            }
+            let key_col_name = to_key_col
+                .get(&tl)
+                .cloned()
+                .or_else(|| {
+                    table_cols
+                        .iter()
+                        .find(|c| {
+                            let cl = c.name.to_lowercase();
+                            !c.is_hidden
+                                && (cl.ends_with("key") || cl.ends_with("id") || cl.ends_with("code"))
+                        })
+                        .map(|c| c.name.clone())
+                })
+                .or_else(|| from_key_col.get(&tl).cloned())
+                .or_else(|| table_cols.iter().find(|c| !c.is_hidden).map(|c| c.name.clone()))
+                .or_else(|| table_cols.first().map(|c| c.name.clone()))
+                .unwrap_or_default();
+            if key_col_name.is_empty() {
+                continue;
+            }
+            let key_type = table_cols
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(&key_col_name))
+                .map(|c| c.data_type.clone())
+                .unwrap_or_else(|| "String".into());
+            let label_column = table_cols
+                .iter()
+                .find(|c| {
+                    !c.is_hidden
+                        && !c.name.eq_ignore_ascii_case(&key_col_name)
+                        && {
+                            let cl = c.name.to_lowercase();
+                            cl.contains("name")
+                                || cl == "title"
+                                || cl == "category"
+                                || cl == "region"
+                                || cl == "country"
+                                || cl == "city"
+                                || cl == "date"
+                        }
+                })
+                .map(|c| c.name.clone());
+            let parent_column = chains
+                .iter()
+                .find(|ch| {
+                    ch.model == m.model_name
+                        && ch.table.eq_ignore_ascii_case(&table)
+                        && ch.key_column.eq_ignore_ascii_case(&key_col_name)
+                })
+                .map(|ch| ch.parent_column.clone());
+            let clean_name = clean_table_concept_name(&table);
+            let cname_slug = slug(&clean_name);
+            if cname_slug.is_empty() {
+                continue;
+            }
+            bound_model_tables.insert((m.model_id.to_lowercase(), tl));
+            star_groups.entry(cname_slug).or_default().push(StarTableEntry {
+                model: m,
+                table,
+                clean_name,
+                key_column: key_col_name,
+                key_type,
+                label_column,
+                parent_column,
+            });
+            drafted_tables += 1;
+        }
+    }
+
+    for (cname_slug, entries) in star_groups {
+        let display_name = entries[0].clean_name.clone();
+        let base_cid = format!("concept.{cname_slug}");
+        if let Some(&existing_idx) = concept_idx_by_slug.get(&cname_slug) {
+            if !is_steward_preserved(
+                &concepts_out[existing_idx].state,
+                concepts_out[existing_idx].locked,
+                &concepts_out[existing_idx].provenance,
+            ) {
+                for e in &entries {
+                    let already = concepts_out[existing_idx].bindings.iter().any(|b| {
+                        b.model_id.eq_ignore_ascii_case(&e.model.model_id)
+                            && b.table.eq_ignore_ascii_case(&e.table)
+                    });
+                    if !already {
+                        concepts_out[existing_idx].bindings.push(ConceptBinding {
+                            model_id: e.model.model_id.clone(),
+                            table: e.table.clone(),
+                            key_column: e.key_column.clone(),
+                            label_column: e.label_column.clone(),
+                            parent_column: e.parent_column.clone(),
+                            source_binding: None,
+                        });
+                    }
+                }
+                concepts_out[existing_idx].properties =
+                    draft_concept_properties(live_models, &concepts_out[existing_idx].bindings);
+            }
+            continue;
+        }
+        if let Some(cert) = existing_concepts
+            .get(base_cid.as_str())
+            .filter(|c| is_steward_preserved(&c.state, c.locked, &c.provenance))
+        {
+            if used_concept_ids.insert(cert.id.clone()) {
+                concepts_out.push((*cert).clone());
+            }
+            continue;
+        }
+        let mut cid = base_cid.clone();
+        let mut c_seq = 2usize;
+        while !used_concept_ids.insert(cid.clone()) {
+            cid = format!("{base_cid}_{c_seq}");
+            c_seq += 1;
+        }
+        let prev_c = existing_concepts.get(cid.as_str()).copied();
+        let mut bindings: Vec<ConceptBinding> = Vec::new();
+        let mut synonyms: Vec<String> = Vec::new();
+        for e in &entries {
+            if !e.table.eq_ignore_ascii_case(&display_name)
+                && !synonyms.iter().any(|s| s.eq_ignore_ascii_case(&e.table))
+            {
+                synonyms.push(e.table.clone());
+            }
+            bindings.push(ConceptBinding {
+                model_id: e.model.model_id.clone(),
+                table: e.table.clone(),
+                key_column: e.key_column.clone(),
+                label_column: e.label_column.clone(),
+                parent_column: e.parent_column.clone(),
+                source_binding: None,
+            });
+        }
+        let properties = draft_concept_properties(live_models, &bindings);
+        let desc = if bindings.len() == 1 {
+            format!(
+                "Business entity from the {} semantic model ({} table).",
+                entries[0].model.model_name, entries[0].table
+            )
+        } else {
+            format!(
+                "Shared {} business entity across {} Semantic Models.",
+                display_name,
+                bindings.len()
+            )
+        };
+        let idx = concepts_out.len();
+        concepts_out.push(OntologyConcept {
+            id: cid,
+            name: display_name,
+            description: prev_c
+                .filter(|p| !p.description.trim().is_empty())
+                .map(|p| p.description.clone())
+                .unwrap_or(desc),
+            synonyms,
+            namespace: prev_c.and_then(|p| p.namespace.clone()),
+            extends: prev_c.and_then(|p| p.extends.clone()),
+            keyless: prev_c.map(|p| p.keyless).unwrap_or(false),
+            key_type: entries[0].key_type.clone(),
+            properties,
+            shared_property_refs: prev_c
+                .map(|p| p.shared_property_refs.clone())
+                .unwrap_or_default(),
+            bindings,
+            state: "auto".into(),
+            locked: false,
+            provenance: prov.clone(),
+        });
+        concept_idx_by_slug.insert(cname_slug, idx);
+    }
+
     // Preserve custom steward/certified/locked semantic links (including intra-model and concept-to-concept links)
     let mut seen_intra_edges: HashSet<(String, String, String, String, String)> = HashSet::new();
     let mut existing_intra_by_edge: HashMap<(String, String, String, String, String), &OntologyLink> =
@@ -943,6 +1243,8 @@ pub fn draft_from_models(
                 || r.from_column.trim().is_empty()
                 || r.to_table.trim().is_empty()
                 || r.to_column.trim().is_empty()
+                || is_technical_table(&r.from_table)
+                || is_technical_table(&r.to_table)
             {
                 continue;
             }
@@ -1019,12 +1321,39 @@ pub fn draft_from_models(
                 .copied()
                 .or_else(|| existing_intra_by_edge.get(&edge_key).copied());
             let is_bidir = r.cross_filtering.to_lowercase().contains("both");
-            let from_is_dim = r.from_table.to_lowercase().starts_with("dim")
-                && r.to_table.to_lowercase().starts_with("fact");
+            let fl = r.from_table.to_lowercase();
+            let tl = r.to_table.to_lowercase();
+            let from_is_dim = fl.starts_with("dim") && tl.starts_with("fact");
             let (inferred_pred, inferred_inv) = if is_bidir {
                 ("relates_to", "relates_to")
             } else if from_is_dim {
                 ("filters", "filtered_by")
+            } else if tl.contains("customer") || tl.contains("client") || tl.contains("account") || tl.contains("buyer") {
+                if fl.contains("order") || fl.contains("sale") || fl.contains("invoice") || fl.contains("quote") {
+                    ("belongs_to", "places")
+                } else {
+                    ("belongs_to", "has")
+                }
+            } else if tl.contains("product") || tl.contains("item") || tl.contains("sku") || tl.contains("material") {
+                ("includes", "included_in")
+            } else if tl.contains("store") || tl.contains("branch") || tl.contains("shop") || tl.contains("channel") {
+                if fl.contains("sale") || fl.contains("order") {
+                    ("sold_at", "sells")
+                } else {
+                    ("located_at", "hosts")
+                }
+            } else if tl.contains("supplier") || tl.contains("vendor") || tl.contains("partner") {
+                ("supplied_by", "supplies")
+            } else if tl.contains("date") || tl.contains("calendar") || tl.contains("period") {
+                ("recorded_on", "dates")
+            } else if tl.contains("employee") || tl.contains("staff") || tl.contains("manager") || tl.contains("rep") {
+                ("managed_by", "manages")
+            } else if tl.contains("geography") || tl.contains("region") || tl.contains("territory") || tl.contains("country") || tl.contains("city") {
+                ("located_in", "contains")
+            } else if tl.contains("currency") {
+                ("denominated_in", "prices")
+            } else if tl.contains("promotion") || tl.contains("campaign") {
+                ("promoted_by", "promotes")
             } else {
                 ("relates_to", "filters")
             };
