@@ -4,7 +4,7 @@ use open_fabric_ontology::auth::AuthProvider;
 use open_fabric_ontology::cache::shared_cache;
 use open_fabric_ontology::engine::{RouterEngine, SingleQuerySpec};
 use open_fabric_ontology::fabric::FabricClient;
-use open_fabric_ontology::http::serve_http;
+use open_fabric_ontology::http::{serve_http, serve_ui};
 use open_fabric_ontology::mcp::serve_stdio;
 use open_fabric_ontology::onelake::{
     list_onelake_checkpoints, load_ontology_from_source,
@@ -32,6 +32,16 @@ struct Cli {
     /// Optional local HTTP JSON sidecar address (e.g. 127.0.0.1:8787) instead of stdio MCP.
     #[arg(long, global = true)]
     http: Option<String>,
+
+    /// Launch the embedded web UI and HTTP API (defaults to 127.0.0.1:8787 when passed without an address).
+    #[arg(
+        long,
+        global = true,
+        num_args = 0..=1,
+        default_missing_value = "127.0.0.1:8787",
+        value_name = "ADDR"
+    )]
+    ui: Option<String>,
 
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -332,7 +342,9 @@ async fn main() -> Result<()> {
 
     match cli.cmd {
         None => {
-            if let Some(addr) = cli.http.as_deref() {
+            if let Some(addr) = cli.ui.as_deref() {
+                serve_ui(engine, addr).await
+            } else if let Some(addr) = cli.http.as_deref() {
                 serve_http(engine, addr).await
             } else {
                 serve_stdio(engine).await

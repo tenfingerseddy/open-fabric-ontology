@@ -3817,6 +3817,7 @@ pub fn plan_ontology_change(old: &VirtualOntology, new: &VirtualOntology) -> Val
                 let bindings_changed = serde_json::to_string(&om.bindings).ok()
                     != serde_json::to_string(&nm.bindings).ok();
                 let changed = om.name != nm.name
+                    || om.description != nm.description
                     || om.state != nm.state
                     || om.namespace != nm.namespace
                     || om.safety.additivity != nm.safety.additivity
@@ -3900,6 +3901,7 @@ pub fn plan_ontology_change(old: &VirtualOntology, new: &VirtualOntology) -> Val
                 let bindings_changed = serde_json::to_string(&oc.bindings).ok()
                     != serde_json::to_string(&nc.bindings).ok();
                 let changed = oc.name != nc.name
+                    || oc.description != nc.description
                     || oc.state != nc.state
                     || oc.namespace != nc.namespace
                     || oc.extends != nc.extends
@@ -8332,4 +8334,1266 @@ fn normalize_state(raw: Option<&str>) -> String {
         Some(s @ ("auto" | "certified" | "conflicted")) => s.to_string(),
         _ => "auto".to_string(),
     }
+}
+
+// ============================================================================
+// App Exact-Draft Patching, Conflict Radar, & Plain-English Plan Summary (v1.9.0)
+// ============================================================================
+
+/// Alias for the JSON change plan returned by `plan_ontology_change`.
+pub type OntologyChangePlan = Value;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyRuleDraft {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    pub statement: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub severity: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub locked: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum OntologyDraftPatch {
+    UpdateConcept {
+        id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        namespace: Option<String>,
+        #[serde(default)]
+        extends: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        synonyms: Option<Vec<String>>,
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
+        locked: Option<bool>,
+    },
+    UpdateMetric {
+        id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        namespace: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        synonyms: Option<Vec<String>>,
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
+        locked: Option<bool>,
+    },
+    UpsertRule {
+        rule: OntologyRuleDraft,
+    },
+    DeleteRule {
+        id: String,
+    },
+    AddSynonym {
+        target_kind: String,
+        target_id: String,
+        synonym: String,
+    },
+    ResolveConflict {
+        action: String,
+        winner_id: String,
+        #[serde(default)]
+        loser_id: Option<String>,
+        #[serde(default)]
+        new_name: Option<String>,
+    },
+    UpdateLink {
+        id: String,
+        #[serde(default)]
+        predicate: Option<String>,
+        #[serde(default)]
+        inverse_predicate: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
+        locked: Option<bool>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConflict {
+    pub id: String,
+    pub kind: String, // duplicate_metric | formula_drift
+    pub title: String,
+    pub left_id: String,
+    pub right_id: String,
+    pub summary: String,
+}
+
+fn validate_state_str(state: &str) -> Result<String> {
+    let s = state.trim().to_lowercase();
+    match s.as_str() {
+        "auto" | "certified" | "conflicted" => Ok(s),
+        _ => anyhow::bail!(
+            "Invalid state '{}'; expected 'auto', 'certified', or 'conflicted'",
+            state
+        ),
+    }
+}
+
+fn normalize_synonyms(items: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in items {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn opt_trimmed(raw: String) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+fn stamp_steward_provenance(prov: &mut Provenance, now: &str) {
+    prov.source = "steward".to_string();
+    prov.updated_at = now.to_string();
+}
+
+/// Apply allowlisted UI/steward draft patches cleanly onto a clone of `base`,
+/// updating item provenance, computing a fresh distinct `version` and 64-hex `sha256`,
+/// enforcing `assert_metadata_only`, and preserving all unrelated items verbatim.
+pub fn apply_draft_patches(
+    base: &VirtualOntology,
+    patches: &[OntologyDraftPatch],
+) -> Result<VirtualOntology> {
+    let mut cand = base.clone();
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    for patch in patches {
+        match patch {
+            OntologyDraftPatch::UpdateConcept {
+                id,
+                name,
+                namespace,
+                extends,
+                description,
+                synonyms,
+                state,
+                locked,
+            } => {
+                let concept = cand
+                    .concepts
+                    .iter_mut()
+                    .find(|c| c.id == *id)
+                    .ok_or_else(|| anyhow::anyhow!("Concept '{}' not found", id))?;
+                if let Some(n) = name {
+                    let t = n.trim();
+                    if t.is_empty() {
+                        anyhow::bail!("Concept '{}' name cannot be empty", id);
+                    }
+                    concept.name = t.to_string();
+                }
+                if let Some(ns) = namespace {
+                    concept.namespace = opt_trimmed(ns.clone());
+                }
+                if let Some(ext) = extends {
+                    concept.extends = opt_trimmed(ext.clone());
+                }
+                if let Some(desc) = description {
+                    concept.description = desc.trim().to_string();
+                }
+                if let Some(syns) = synonyms {
+                    concept.synonyms = normalize_synonyms(syns.clone());
+                }
+                if let Some(st) = state {
+                    concept.state = validate_state_str(st)?;
+                }
+                if let Some(lk) = locked {
+                    concept.locked = *lk;
+                }
+                stamp_steward_provenance(&mut concept.provenance, &now);
+            }
+            OntologyDraftPatch::UpdateMetric {
+                id,
+                name,
+                namespace,
+                description,
+                synonyms,
+                state,
+                locked,
+            } => {
+                let metric = cand
+                    .metrics
+                    .iter_mut()
+                    .find(|m| m.id == *id)
+                    .ok_or_else(|| anyhow::anyhow!("Metric '{}' not found", id))?;
+                if let Some(n) = name {
+                    let t = n.trim();
+                    if t.is_empty() {
+                        anyhow::bail!("Metric '{}' name cannot be empty", id);
+                    }
+                    metric.name = t.to_string();
+                }
+                if let Some(ns) = namespace {
+                    metric.namespace = opt_trimmed(ns.clone());
+                }
+                if let Some(desc) = description {
+                    metric.description = desc.trim().to_string();
+                }
+                if let Some(syns) = synonyms {
+                    metric.synonyms = normalize_synonyms(syns.clone());
+                }
+                if let Some(st) = state {
+                    metric.state = validate_state_str(st)?;
+                }
+                if let Some(lk) = locked {
+                    metric.locked = *lk;
+                }
+                stamp_steward_provenance(&mut metric.provenance, &now);
+            }
+            OntologyDraftPatch::UpsertRule { rule } => {
+                let r_name = rule.name.trim();
+                let r_stmt = rule.statement.trim();
+                if r_name.is_empty() {
+                    anyhow::bail!("Rule name cannot be empty");
+                }
+                if r_stmt.is_empty() {
+                    anyhow::bail!("Rule statement cannot be empty");
+                }
+                let r_id = if rule.id.trim().is_empty() {
+                    let s = slug(r_name);
+                    if s.is_empty() {
+                        anyhow::bail!("Rule id cannot be empty");
+                    }
+                    format!("rule.{s}")
+                } else {
+                    rule.id.trim().to_string()
+                };
+                let r_scope = match rule
+                    .scope
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("global")
+                {
+                    s @ ("global" | "namespace" | "model" | "concept" | "metric" | "link") => {
+                        s.to_string()
+                    }
+                    other => anyhow::bail!("Invalid rule scope '{}'", other),
+                };
+                let r_sev = match rule
+                    .severity
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("guidance")
+                {
+                    s @ ("info" | "guidance" | "must") => s.to_string(),
+                    other => anyhow::bail!("Invalid rule severity '{}'", other),
+                };
+                let r_state = match rule
+                    .state
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(st) => validate_state_str(st)?,
+                    None => "certified".to_string(),
+                };
+                let targets: Vec<String> = rule
+                    .targets
+                    .iter()
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                let tags = normalize_synonyms(rule.tags.clone());
+                let ns = rule.namespace.clone().and_then(opt_trimmed);
+
+                if let Some(existing) = cand.rules.iter_mut().find(|r| r.id == r_id) {
+                    existing.name = r_name.to_string();
+                    existing.statement = r_stmt.to_string();
+                    existing.namespace = ns;
+                    existing.scope = r_scope;
+                    existing.targets = targets;
+                    existing.severity = r_sev;
+                    existing.tags = tags;
+                    existing.state = r_state;
+                    if let Some(lk) = rule.locked {
+                        existing.locked = lk;
+                    }
+                    stamp_steward_provenance(&mut existing.provenance, &now);
+                } else {
+                    cand.rules.push(OntologyRule {
+                        id: r_id,
+                        name: r_name.to_string(),
+                        statement: r_stmt.to_string(),
+                        namespace: ns,
+                        scope: r_scope,
+                        targets,
+                        severity: r_sev,
+                        tags,
+                        state: r_state,
+                        locked: rule.locked.unwrap_or(false),
+                        provenance: Provenance {
+                            source: "steward".to_string(),
+                            updated_at: now.clone(),
+                            actor: None,
+                            decision_ref: None,
+                        },
+                    });
+                }
+            }
+            OntologyDraftPatch::DeleteRule { id } => {
+                let before = cand.rules.len();
+                cand.rules.retain(|r| r.id != *id);
+                if cand.rules.len() == before {
+                    anyhow::bail!("Rule '{}' not found", id);
+                }
+            }
+            OntologyDraftPatch::AddSynonym {
+                target_kind,
+                target_id,
+                synonym,
+            } => {
+                let syn = synonym.trim();
+                if syn.is_empty() {
+                    anyhow::bail!("Synonym cannot be empty");
+                }
+                match target_kind.trim().to_lowercase().as_str() {
+                    "metric" => {
+                        let m = cand
+                            .metrics
+                            .iter_mut()
+                            .find(|m| m.id == *target_id)
+                            .ok_or_else(|| anyhow::anyhow!("Metric '{}' not found", target_id))?;
+                        if !m.synonyms.iter().any(|s| s.eq_ignore_ascii_case(syn)) {
+                            m.synonyms.push(syn.to_string());
+                        }
+                        stamp_steward_provenance(&mut m.provenance, &now);
+                    }
+                    "concept" => {
+                        let c = cand
+                            .concepts
+                            .iter_mut()
+                            .find(|c| c.id == *target_id)
+                            .ok_or_else(|| anyhow::anyhow!("Concept '{}' not found", target_id))?;
+                        if !c.synonyms.iter().any(|s| s.eq_ignore_ascii_case(syn)) {
+                            c.synonyms.push(syn.to_string());
+                        }
+                        stamp_steward_provenance(&mut c.provenance, &now);
+                    }
+                    "shared_property" | "sharedproperty" => {
+                        let sp = cand
+                            .shared_properties
+                            .iter_mut()
+                            .find(|p| p.id == *target_id)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("Shared property '{}' not found", target_id)
+                            })?;
+                        if !sp.synonyms.iter().any(|s| s.eq_ignore_ascii_case(syn)) {
+                            sp.synonyms.push(syn.to_string());
+                        }
+                        stamp_steward_provenance(&mut sp.provenance, &now);
+                    }
+                    other => {
+                        anyhow::bail!(
+                            "Invalid add_synonym target_kind '{}'; expected 'metric', 'concept', or 'shared_property'",
+                            other
+                        );
+                    }
+                }
+            }
+            OntologyDraftPatch::ResolveConflict {
+                action,
+                winner_id,
+                loser_id,
+                new_name,
+            } => {
+                let act = action.trim().to_lowercase();
+                let winner_idx = cand
+                    .metrics
+                    .iter()
+                    .position(|m| m.id == *winner_id)
+                    .ok_or_else(|| anyhow::anyhow!("Winner metric '{}' not found", winner_id))?;
+                let loser_idx = match loser_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != winner_id.as_str())
+                {
+                    Some(lid) => Some(
+                        cand.metrics
+                            .iter()
+                            .position(|m| m.id == lid)
+                            .ok_or_else(|| anyhow::anyhow!("Loser metric '{}' not found", lid))?,
+                    ),
+                    None => None,
+                };
+
+                match act.as_str() {
+                    "same_thing" => {
+                        if let Some(li) = loser_idx {
+                            let loser = cand.metrics[li].clone();
+                            let w = &mut cand.metrics[winner_idx];
+                            for mut b in loser.bindings {
+                                let exists = w.bindings.iter().any(|wb| {
+                                    wb.model_id.eq_ignore_ascii_case(&b.model_id)
+                                        && wb.measure.eq_ignore_ascii_case(&b.measure)
+                                });
+                                if !exists {
+                                    b.role = "alternate".to_string();
+                                    w.bindings.push(b);
+                                }
+                            }
+                            if !loser.name.eq_ignore_ascii_case(&w.name)
+                                && !w.synonyms.iter().any(|s| s.eq_ignore_ascii_case(&loser.name))
+                            {
+                                w.synonyms.push(loser.name);
+                            }
+                            for s in loser.synonyms {
+                                if !w.synonyms.iter().any(|ws| ws.eq_ignore_ascii_case(&s)) {
+                                    w.synonyms.push(s);
+                                }
+                            }
+                            w.state = "certified".to_string();
+                            w.provenance.decision_ref = Some("conflict_merged".to_string());
+                            stamp_steward_provenance(&mut w.provenance, &now);
+                            cand.metrics.remove(li);
+                        } else {
+                            let w = &mut cand.metrics[winner_idx];
+                            w.state = "certified".to_string();
+                            w.provenance.decision_ref = Some("conflict_merged".to_string());
+                            stamp_steward_provenance(&mut w.provenance, &now);
+                        }
+                    }
+                    "keep_both" => {
+                        let w = &mut cand.metrics[winner_idx];
+                        w.state = "certified".to_string();
+                        w.provenance.decision_ref = Some("conflict_kept_both".to_string());
+                        stamp_steward_provenance(&mut w.provenance, &now);
+                        if let Some(li) = loser_idx {
+                            let rename_to = new_name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| {
+                                    let l = &cand.metrics[li];
+                                    let suffix = l
+                                        .owner_team
+                                        .as_deref()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .or_else(|| {
+                                            l.bindings.first().map(|b| b.model_id.as_str())
+                                        })
+                                        .unwrap_or("Alt");
+                                    format!("{} ({})", l.name, suffix)
+                                });
+                            let l = &mut cand.metrics[li];
+                            l.name = rename_to;
+                            l.state = "certified".to_string();
+                            l.provenance.decision_ref = Some("conflict_kept_both".to_string());
+                            stamp_steward_provenance(&mut l.provenance, &now);
+                        } else if let Some(rn) = new_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            cand.metrics[winner_idx].name = rn.to_string();
+                        }
+                    }
+                    "make_official" => {
+                        let w = &mut cand.metrics[winner_idx];
+                        w.state = "certified".to_string();
+                        if let Some(first_b) = w.bindings.first_mut() {
+                            first_b.role = "canonical".to_string();
+                        }
+                        w.provenance.decision_ref = Some("conflict_official".to_string());
+                        stamp_steward_provenance(&mut w.provenance, &now);
+                        if let Some(li) = loser_idx {
+                            let l = &mut cand.metrics[li];
+                            if let Some(rn) = new_name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                l.name = rn.to_string();
+                            }
+                            l.state = "auto".to_string();
+                            for b in &mut l.bindings {
+                                b.role = "alternate".to_string();
+                            }
+                            l.provenance.decision_ref = Some("conflict_official".to_string());
+                            stamp_steward_provenance(&mut l.provenance, &now);
+                        }
+                    }
+                    "dismiss" => {
+                        let w = &mut cand.metrics[winner_idx];
+                        if w.state == "conflicted" {
+                            w.state = "auto".to_string();
+                        }
+                        w.provenance.decision_ref = Some("conflict_dismissed".to_string());
+                        stamp_steward_provenance(&mut w.provenance, &now);
+                        if let Some(li) = loser_idx {
+                            let l = &mut cand.metrics[li];
+                            if l.state == "conflicted" {
+                                l.state = "auto".to_string();
+                            }
+                            l.provenance.decision_ref = Some("conflict_dismissed".to_string());
+                            stamp_steward_provenance(&mut l.provenance, &now);
+                        }
+                    }
+                    other => {
+                        anyhow::bail!(
+                            "Invalid resolve_conflict action '{}'; expected 'same_thing', 'keep_both', 'make_official', or 'dismiss'",
+                            other
+                        );
+                    }
+                }
+            }
+            OntologyDraftPatch::UpdateLink {
+                id,
+                predicate,
+                inverse_predicate,
+                description,
+                state,
+                locked,
+            } => {
+                let link = cand
+                    .links
+                    .iter_mut()
+                    .find(|l| l.id == *id)
+                    .ok_or_else(|| anyhow::anyhow!("Link '{}' not found", id))?;
+                if let Some(p) = predicate {
+                    link.predicate = opt_trimmed(p.clone());
+                }
+                if let Some(ip) = inverse_predicate {
+                    link.inverse_predicate = opt_trimmed(ip.clone());
+                }
+                if let Some(desc) = description {
+                    link.description = desc.trim().to_string();
+                }
+                if let Some(st) = state {
+                    link.state = validate_state_str(st)?;
+                }
+                if let Some(lk) = locked {
+                    link.locked = *lk;
+                }
+                stamp_steward_provenance(&mut link.provenance, &now);
+            }
+        }
+    }
+
+    cand.generated_at = now;
+    cand.sha256 = None;
+    let content_seed = sha256_hex(&serde_json::to_string(&cand)?);
+    let ts_tag = chrono::Utc::now().format("%Y%m%d%H%M%S");
+    cand.version = format!("v1-{}-{}", ts_tag, &content_seed[..8]);
+    let digest = sha256_hex(&serde_json::to_string(&cand)?);
+    cand.sha256 = Some(digest);
+
+    let val_json = serde_json::to_value(&cand)?;
+    crate::onelake::assert_metadata_only(&val_json)?;
+    Ok(cand)
+}
+
+fn metric_team_label(m: &OntologyMetric, ont: &VirtualOntology) -> String {
+    if let Some(team) = m.owner_team.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return team.to_string();
+    }
+    if let Some(ns_id) = m.namespace.as_deref() {
+        if let Some(ns) = ont.namespaces.iter().find(|n| n.id == ns_id) {
+            return ns.name.clone();
+        }
+    }
+    if let Some(b) = m.bindings.first() {
+        if let Some(om) = ont.models.iter().find(|om| om.model_id == b.model_id) {
+            return om.name.clone();
+        }
+        return b.model_id.clone();
+    }
+    m.id.clone()
+}
+
+fn metric_is_resolved_conflict(m: &OntologyMetric) -> bool {
+    matches!(
+        m.provenance.decision_ref.as_deref(),
+        Some("conflict_dismissed" | "conflict_official" | "conflict_merged")
+    )
+}
+
+/// Detect plain-English metric conflicts in `ont` (same-name metrics with different `daxHash`
+/// or `state == "conflicted"`, plus single-metric formula drift across bindings).
+pub fn detect_app_conflicts(ont: &VirtualOntology) -> Vec<AppConflict> {
+    let mut conflicts: Vec<AppConflict> = Vec::new();
+    let mut covered_ids: HashSet<String> = HashSet::new();
+
+    // 1. Group metrics by normalized lowercase name
+    let mut by_name: BTreeMap<String, Vec<&OntologyMetric>> = BTreeMap::new();
+    for m in &ont.metrics {
+        by_name.entry(m.name.trim().to_lowercase()).or_default().push(m);
+    }
+
+    for group in by_name.values() {
+        if group.len() < 2 {
+            continue;
+        }
+        for i in 0..group.len() {
+            for j in (i + 1)..group.len() {
+                let left = group[i];
+                let right = group[j];
+                if metric_is_resolved_conflict(left) && metric_is_resolved_conflict(right) {
+                    continue;
+                }
+                let left_hashes: HashSet<&str> = left
+                    .bindings
+                    .iter()
+                    .filter_map(|b| b.dax_hash.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                    .collect();
+                let right_hashes: HashSet<&str> = right
+                    .bindings
+                    .iter()
+                    .filter_map(|b| b.dax_hash.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                    .collect();
+                let hashes_differ = !left_hashes.is_empty()
+                    && !right_hashes.is_empty()
+                    && left_hashes != right_hashes;
+                let any_conflicted = left.state == "conflicted" || right.state == "conflicted";
+                if hashes_differ || any_conflicted {
+                    let left_label = metric_team_label(left, ont);
+                    let right_label = metric_team_label(right, ont);
+                    let base_id = format!("conflict.{}", slug(&left.name));
+                    let cid = if conflicts.iter().any(|c| c.id == base_id) {
+                        format!("{base_id}.{}_{}", slug(&left.id), slug(&right.id))
+                    } else {
+                        base_id
+                    };
+                    conflicts.push(AppConflict {
+                        id: cid,
+                        kind: "duplicate_metric".to_string(),
+                        title: format!(
+                            "Two teams use the name {} for different things",
+                            left.name
+                        ),
+                        left_id: left.id.clone(),
+                        right_id: right.id.clone(),
+                        summary: format!(
+                            "{} and {} define {} with different DAX formulas.",
+                            left_label, right_label, left.name
+                        ),
+                    });
+                    covered_ids.insert(left.id.clone());
+                    covered_ids.insert(right.id.clone());
+                }
+            }
+        }
+    }
+
+    // 2. Single metrics marked conflicted or having multiple differing daxHashes across bindings
+    for m in &ont.metrics {
+        if covered_ids.contains(&m.id) || metric_is_resolved_conflict(m) {
+            continue;
+        }
+        let distinct_hashes: HashSet<&str> = m
+            .bindings
+            .iter()
+            .filter_map(|b| b.dax_hash.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .collect();
+        if m.state == "conflicted" || distinct_hashes.len() >= 2 {
+            let team = metric_team_label(m, ont);
+            let base_id = format!("conflict.{}", slug(&m.id));
+            let summary = if distinct_hashes.len() >= 2 {
+                format!(
+                    "{} has {} different DAX formulas across connected models.",
+                    m.name,
+                    distinct_hashes.len()
+                )
+            } else {
+                format!(
+                    "{} in {} is flagged as conflicted and needs a steward decision.",
+                    m.name, team
+                )
+            };
+            conflicts.push(AppConflict {
+                id: base_id,
+                kind: "formula_drift".to_string(),
+                title: format!("{} has conflicting formulas across models", m.name),
+                left_id: m.id.clone(),
+                right_id: m.id.clone(),
+                summary,
+            });
+        }
+    }
+
+    conflicts.sort_by(|a, b| a.id.cmp(&b.id));
+    conflicts
+}
+
+fn extract_id_from_label(raw: &str) -> String {
+    if let (Some(open), Some(close)) = (raw.rfind('('), raw.rfind(')')) {
+        if open + 1 < close {
+            return raw[open + 1..close].trim().to_string();
+        }
+    }
+    raw.trim().to_string()
+}
+
+/// Produce plain-English impact summary lists from `plan_ontology_change` + `OntologyGraph::impact_graph`:
+/// returns `(affected_ids, affected_models, protected_hits, plain_summary)`.
+pub fn summarize_plan_plain(
+    plan: &OntologyChangePlan,
+    ont: &VirtualOntology,
+) -> (Vec<String>, Vec<String>, Vec<String>, String) {
+    let mut affected_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut affected_models: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut protected_hits: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    let blast = &plan["blast_radius"];
+    let push_arr = |key: &str, out: &mut std::collections::BTreeSet<String>| {
+        if let Some(arr) = blast.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if !s.trim().is_empty() {
+                        out.insert(s.trim().to_string());
+                    }
+                }
+            }
+        }
+    };
+
+    push_arr("affected_namespaces", &mut affected_ids);
+    push_arr("affected_shared_properties", &mut affected_ids);
+    push_arr("affected_concepts", &mut affected_ids);
+    push_arr("affected_links", &mut affected_ids);
+    push_arr("affected_rules", &mut affected_ids);
+
+    // Map affected_metrics (stored by name in plan_ontology_change) back to metric IDs
+    if let Some(arr) = blast.get("affected_metrics").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(name) = item.as_str() {
+                let mut matched = false;
+                for m in &ont.metrics {
+                    if m.id == name || m.name.eq_ignore_ascii_case(name) {
+                        affected_ids.insert(m.id.clone());
+                        matched = true;
+                    }
+                }
+                if !matched && !name.trim().is_empty() {
+                    affected_ids.insert(name.trim().to_string());
+                }
+            }
+        }
+    }
+
+    // Extract clean model IDs from "Name (model-id)" labels
+    if let Some(arr) = blast.get("affected_models").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(raw) = item.as_str() {
+                let mid = extract_id_from_label(raw);
+                if !mid.is_empty() {
+                    affected_models.insert(mid);
+                }
+            }
+        }
+    }
+
+    // Expand downstream blast radius via < 2 ms in-memory OntologyGraph::impact_graph
+    let seeds: Vec<String> = affected_ids
+        .iter()
+        .chain(affected_models.iter())
+        .cloned()
+        .collect();
+    if !seeds.is_empty() {
+        let graph = OntologyGraph::build(ont);
+        for seed in &seeds {
+            let imp = graph.impact_graph(ont, seed, 4);
+            if !imp["found"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            for k in ["concepts", "metrics", "rules"] {
+                if let Some(arr) = imp.get(k).and_then(|v| v.as_array()) {
+                    for v in arr {
+                        if let Some(s) = v.as_str() {
+                            affected_ids.insert(s.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(arr) = imp.get("models").and_then(|v| v.as_array()) {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        affected_models.insert(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect protected (locked) hits from plan.locked_violations and from locked affected items in ont
+    if let Some(arr) = plan.get("locked_violations").and_then(|v| v.as_array()) {
+        for v in arr {
+            if let Some(msg) = v.as_str() {
+                let id = extract_id_from_label(msg);
+                if !id.is_empty() {
+                    protected_hits.insert(id);
+                }
+            }
+        }
+    }
+    let locked_ids: HashSet<&str> = ont
+        .namespaces
+        .iter()
+        .filter(|x| x.locked)
+        .map(|x| x.id.as_str())
+        .chain(ont.shared_properties.iter().filter(|x| x.locked).map(|x| x.id.as_str()))
+        .chain(ont.models.iter().filter(|x| x.locked).map(|x| x.model_id.as_str()))
+        .chain(ont.concepts.iter().filter(|x| x.locked).map(|x| x.id.as_str()))
+        .chain(ont.metrics.iter().filter(|x| x.locked).map(|x| x.id.as_str()))
+        .chain(ont.links.iter().filter(|x| x.locked).map(|x| x.id.as_str()))
+        .chain(ont.rules.iter().filter(|x| x.locked).map(|x| x.id.as_str()))
+        .collect();
+    for id in affected_ids.iter().chain(affected_models.iter()) {
+        if locked_ids.contains(id.as_str()) {
+            protected_hits.insert(id.clone());
+        }
+    }
+
+    let official_metrics_hit = ont
+        .metrics
+        .iter()
+        .filter(|m| m.state == "certified" && affected_ids.contains(&m.id))
+        .count();
+    let total_metrics_hit = ont
+        .metrics
+        .iter()
+        .filter(|m| affected_ids.contains(&m.id))
+        .count();
+
+    let affected_ids_vec: Vec<String> = affected_ids.into_iter().collect();
+    let affected_models_vec: Vec<String> = affected_models.into_iter().collect();
+    let protected_hits_vec: Vec<String> = protected_hits.into_iter().collect();
+
+    let plain_summary = if affected_ids_vec.is_empty() && affected_models_vec.is_empty() {
+        "No changes detected in this draft.".to_string()
+    } else {
+        let mut parts: Vec<String> = Vec::new();
+        if official_metrics_hit > 0 {
+            let m_word = if official_metrics_hit == 1 { "metric" } else { "metrics" };
+            let mod_cnt = affected_models_vec.len();
+            let mod_word = if mod_cnt == 1 { "model" } else { "models" };
+            if mod_cnt > 0 {
+                parts.push(format!(
+                    "Affects {} official {} in {} {}.",
+                    official_metrics_hit, m_word, mod_cnt, mod_word
+                ));
+            } else {
+                parts.push(format!("Affects {} official {}.", official_metrics_hit, m_word));
+            }
+        } else if total_metrics_hit > 0 {
+            let m_word = if total_metrics_hit == 1 { "metric" } else { "metrics" };
+            let mod_cnt = affected_models_vec.len();
+            let mod_word = if mod_cnt == 1 { "model" } else { "models" };
+            if mod_cnt > 0 {
+                parts.push(format!(
+                    "Affects {} {} in {} {}.",
+                    total_metrics_hit, m_word, mod_cnt, mod_word
+                ));
+            } else {
+                parts.push(format!("Affects {} {}.", total_metrics_hit, m_word));
+            }
+        } else {
+            let n = affected_ids_vec.len().max(affected_models_vec.len());
+            let item_word = if n == 1 { "item" } else { "items" };
+            let mod_cnt = affected_models_vec.len();
+            let mod_word = if mod_cnt == 1 { "model" } else { "models" };
+            if mod_cnt > 0 {
+                parts.push(format!(
+                    "Affects {} ontology {} across {} {}.",
+                    n, item_word, mod_cnt, mod_word
+                ));
+            } else {
+                parts.push(format!("Affects {} ontology {}.", n, item_word));
+            }
+        }
+        if !protected_hits_vec.is_empty() {
+            let p = protected_hits_vec.len();
+            let p_verb = if p == 1 { "is" } else { "are" };
+            parts.push(format!("{} {} protected.", p, p_verb));
+        }
+        parts.join(" ")
+    };
+
+    (
+        affected_ids_vec,
+        affected_models_vec,
+        protected_hits_vec,
+        plain_summary,
+    )
+}
+
+/// Built-in sample Virtual Ontology used when `--ui` starts with zero `--ontology` source
+/// and no locally cached Fabric models so the interactive app works out of the box with 0 DAX queries.
+pub fn sample_app_ontology() -> VirtualOntology {
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let prov = Provenance {
+        source: "steward".to_string(),
+        updated_at: now.clone(),
+        actor: Some("Sample Steward".to_string()),
+        decision_ref: None,
+    };
+    let mut ont = VirtualOntology {
+        schema_version: "1.0".to_string(),
+        version: "v1-sample".to_string(),
+        generated_at: now.clone(),
+        sha256: None,
+        namespaces: vec![
+            OntologyNamespace {
+                id: "ns.finance".to_string(),
+                name: "Finance".to_string(),
+                description: "Certified financial reporting terms and rules.".to_string(),
+                owner_team: Some("Finance".to_string()),
+                state: "certified".to_string(),
+                locked: false,
+                provenance: prov.clone(),
+            },
+            OntologyNamespace {
+                id: "ns.sales".to_string(),
+                name: "Sales".to_string(),
+                description: "Commercial pipeline and order terms.".to_string(),
+                owner_team: Some("Sales".to_string()),
+                state: "certified".to_string(),
+                locked: false,
+                provenance: prov.clone(),
+            },
+        ],
+        shared_properties: vec![SharedProperty {
+            id: "prop.currency".to_string(),
+            name: "Currency Code".to_string(),
+            data_type: "String".to_string(),
+            description: "ISO 4217 currency code for monetary figures.".to_string(),
+            synonyms: vec!["currency".to_string(), "ccy".to_string()],
+            unit: None,
+            state: "certified".to_string(),
+            locked: false,
+            provenance: prov.clone(),
+        }],
+        models: vec![
+            OntologyModel {
+                model_id: "sample-finance".to_string(),
+                workspace_id: "ws-sample".to_string(),
+                workspace_name: "Sample Workspace".to_string(),
+                name: "Finance_SM".to_string(),
+                domain: "Finance".to_string(),
+                namespace: Some("ns.finance".to_string()),
+                status: "certified".to_string(),
+                default_date_column: Some("'Calendar'[Date]".to_string()),
+                schema_hash: sha256_hex("sample-finance-v1"),
+                refresh_gen: now.clone(),
+                locked: false,
+                quality: None,
+            },
+            OntologyModel {
+                model_id: "sample-sales".to_string(),
+                workspace_id: "ws-sample".to_string(),
+                workspace_name: "Sample Workspace".to_string(),
+                name: "Sales_SM".to_string(),
+                domain: "Sales".to_string(),
+                namespace: Some("ns.sales".to_string()),
+                status: "promoted".to_string(),
+                default_date_column: Some("'Calendar'[Date]".to_string()),
+                schema_hash: sha256_hex("sample-sales-v1"),
+                refresh_gen: now.clone(),
+                locked: false,
+                quality: None,
+            },
+        ],
+        concepts: vec![
+            OntologyConcept {
+                id: "concept.customer".to_string(),
+                name: "Customer".to_string(),
+                description: "An account that buys products or services.".to_string(),
+                synonyms: vec!["client".to_string(), "account".to_string()],
+                namespace: Some("ns.sales".to_string()),
+                extends: None,
+                keyless: false,
+                key_type: "String".to_string(),
+                properties: vec![],
+                shared_property_refs: vec!["prop.currency".to_string()],
+                bindings: vec![
+                    ConceptBinding {
+                        model_id: "sample-finance".to_string(),
+                        table: "DimCustomer".to_string(),
+                        key_column: "CustomerId".to_string(),
+                        label_column: Some("CustomerName".to_string()),
+                        parent_column: None,
+                        source_binding: None,
+                    },
+                    ConceptBinding {
+                        model_id: "sample-sales".to_string(),
+                        table: "Customer".to_string(),
+                        key_column: "CustomerId".to_string(),
+                        label_column: Some("CustomerName".to_string()),
+                        parent_column: None,
+                        source_binding: None,
+                    },
+                ],
+                state: "certified".to_string(),
+                locked: false,
+                provenance: prov.clone(),
+            },
+            OntologyConcept {
+                id: "concept.enterprise_customer".to_string(),
+                name: "Enterprise Customer".to_string(),
+                description: "A large customer account with an annual contract.".to_string(),
+                synonyms: vec!["enterprise".to_string(), "key account".to_string()],
+                namespace: Some("ns.finance".to_string()),
+                extends: Some("concept.customer".to_string()),
+                keyless: false,
+                key_type: "String".to_string(),
+                properties: vec![],
+                shared_property_refs: vec![],
+                bindings: vec![ConceptBinding {
+                    model_id: "sample-finance".to_string(),
+                    table: "DimCustomer".to_string(),
+                    key_column: "CustomerId".to_string(),
+                    label_column: Some("CustomerName".to_string()),
+                    parent_column: None,
+                    source_binding: None,
+                }],
+                state: "certified".to_string(),
+                locked: false,
+                provenance: prov.clone(),
+            },
+            OntologyConcept {
+                id: "concept.order".to_string(),
+                name: "Order".to_string(),
+                description: "A confirmed customer purchase order.".to_string(),
+                synonyms: vec!["sales order".to_string()],
+                namespace: Some("ns.sales".to_string()),
+                extends: None,
+                keyless: false,
+                key_type: "String".to_string(),
+                properties: vec![],
+                shared_property_refs: vec![],
+                bindings: vec![ConceptBinding {
+                    model_id: "sample-sales".to_string(),
+                    table: "FactOrder".to_string(),
+                    key_column: "OrderId".to_string(),
+                    label_column: None,
+                    parent_column: None,
+                    source_binding: None,
+                }],
+                state: "certified".to_string(),
+                locked: false,
+                provenance: prov.clone(),
+            },
+            OntologyConcept {
+                id: "concept.product".to_string(),
+                name: "Product".to_string(),
+                description: "An item or service offered for sale.".to_string(),
+                synonyms: vec!["sku".to_string(), "item".to_string()],
+                namespace: Some("ns.sales".to_string()),
+                extends: None,
+                keyless: false,
+                key_type: "String".to_string(),
+                properties: vec![],
+                shared_property_refs: vec![],
+                bindings: vec![ConceptBinding {
+                    model_id: "sample-sales".to_string(),
+                    table: "DimProduct".to_string(),
+                    key_column: "ProductId".to_string(),
+                    label_column: Some("ProductName".to_string()),
+                    parent_column: None,
+                    source_binding: None,
+                }],
+                state: "certified".to_string(),
+                locked: false,
+                provenance: prov.clone(),
+            },
+        ],
+        metrics: vec![
+            OntologyMetric {
+                id: "metric.net_sales_finance".to_string(),
+                name: "Net Sales".to_string(),
+                description: "Gross invoiced sales minus returns and rebates.".to_string(),
+                synonyms: vec!["revenue".to_string(), "net revenue".to_string()],
+                namespace: Some("ns.finance".to_string()),
+                unit: Some("currency".to_string()),
+                polarity: Some("higher_is_better".to_string()),
+                owner_model_id: Some("sample-finance".to_string()),
+                owner_team: Some("Finance".to_string()),
+                safety: MetricSafety {
+                    additivity: "additive".to_string(),
+                    blocked_ops: vec![],
+                    detected_by: "steward".to_string(),
+                },
+                bindings: vec![MetricBinding {
+                    model_id: "sample-finance".to_string(),
+                    table: "FactLedger".to_string(),
+                    measure: "Net Sales".to_string(),
+                    role: "canonical".to_string(),
+                    grain: Some("day".to_string()),
+                    default_date_axis: Some("'Calendar'[Date]".to_string()),
+                    dax_hash: Some(sha256_hex("SUM(FactLedger[Gross]) - SUM(FactLedger[Rebates])")),
+                    model_hash: None,
+                    evidence_tier: Some("certified".to_string()),
+                    formula_summary: Some("Gross sales minus rebates".to_string()),
+                    verified_at: Some(now.clone()),
+                }],
+                state: "certified".to_string(),
+                locked: false,
+                provenance: prov.clone(),
+            },
+            OntologyMetric {
+                id: "metric.net_sales_sales".to_string(),
+                name: "Net Sales".to_string(),
+                description: "Booked order value before rebates.".to_string(),
+                synonyms: vec!["bookings".to_string()],
+                namespace: Some("ns.sales".to_string()),
+                unit: Some("currency".to_string()),
+                polarity: Some("higher_is_better".to_string()),
+                owner_model_id: Some("sample-sales".to_string()),
+                owner_team: Some("Sales".to_string()),
+                safety: MetricSafety {
+                    additivity: "additive".to_string(),
+                    blocked_ops: vec![],
+                    detected_by: "steward".to_string(),
+                },
+                bindings: vec![MetricBinding {
+                    model_id: "sample-sales".to_string(),
+                    table: "FactOrder".to_string(),
+                    measure: "Net Sales".to_string(),
+                    role: "alternate".to_string(),
+                    grain: Some("day".to_string()),
+                    default_date_axis: Some("'Calendar'[Date]".to_string()),
+                    dax_hash: Some(sha256_hex("SUM(FactOrder[OrderValue])")),
+                    model_hash: None,
+                    evidence_tier: Some("auto".to_string()),
+                    formula_summary: Some("Booked order value".to_string()),
+                    verified_at: Some(now.clone()),
+                }],
+                state: "conflicted".to_string(),
+                locked: false,
+                provenance: prov.clone(),
+            },
+        ],
+        links: vec![
+            OntologyLink {
+                id: "link.customer.places.order".to_string(),
+                concept_id: "concept.customer".to_string(),
+                namespace: Some("ns.sales".to_string()),
+                predicate: Some("places".to_string()),
+                inverse_predicate: Some("is placed by".to_string()),
+                from_concept_id: Some("concept.customer".to_string()),
+                to_concept_id: Some("concept.order".to_string()),
+                scope: Some("cross_model".to_string()),
+                join_table_free: false,
+                description: "A customer places one or more purchase orders.".to_string(),
+                from: ColumnRef {
+                    model_id: "sample-finance".to_string(),
+                    table: "DimCustomer".to_string(),
+                    column: "CustomerId".to_string(),
+                },
+                to: ColumnRef {
+                    model_id: "sample-sales".to_string(),
+                    table: "FactOrder".to_string(),
+                    column: "CustomerId".to_string(),
+                },
+                cardinality: "1:N".to_string(),
+                join_safety: "safe_treatas".to_string(),
+                xref: None,
+                grain_rule: None,
+                verification: LinkVerification {
+                    overlap_pct: 100.0,
+                    from_unique_pct: 100.0,
+                    to_unique_pct: 25.0,
+                    null_key_pct: 0.0,
+                    coincidence_passed: true,
+                    verified_at: now.clone(),
+                },
+                state: "certified".to_string(),
+                locked: false,
+                provenance: prov.clone(),
+            },
+            OntologyLink {
+                id: "link.order.contains.product".to_string(),
+                concept_id: "concept.order".to_string(),
+                namespace: Some("ns.sales".to_string()),
+                predicate: Some("contains".to_string()),
+                inverse_predicate: Some("is contained in".to_string()),
+                from_concept_id: Some("concept.order".to_string()),
+                to_concept_id: Some("concept.product".to_string()),
+                scope: Some("intra_model".to_string()),
+                join_table_free: false,
+                description: "Each order contains one or more products.".to_string(),
+                from: ColumnRef {
+                    model_id: "sample-sales".to_string(),
+                    table: "FactOrder".to_string(),
+                    column: "ProductId".to_string(),
+                },
+                to: ColumnRef {
+                    model_id: "sample-sales".to_string(),
+                    table: "DimProduct".to_string(),
+                    column: "ProductId".to_string(),
+                },
+                cardinality: "N:1".to_string(),
+                join_safety: "safe_treatas".to_string(),
+                xref: None,
+                grain_rule: None,
+                verification: LinkVerification {
+                    overlap_pct: 100.0,
+                    from_unique_pct: 20.0,
+                    to_unique_pct: 100.0,
+                    null_key_pct: 0.0,
+                    coincidence_passed: true,
+                    verified_at: now.clone(),
+                },
+                state: "certified".to_string(),
+                locked: false,
+                provenance: prov.clone(),
+            },
+        ],
+        rules: vec![OntologyRule {
+            id: "rule.enterprise_threshold".to_string(),
+            name: "Enterprise threshold".to_string(),
+            statement: "An Enterprise Customer has annual revenue of at least A$250,000.".to_string(),
+            namespace: Some("ns.finance".to_string()),
+            scope: "concept".to_string(),
+            targets: vec!["concept.enterprise_customer".to_string()],
+            severity: "must".to_string(),
+            tags: vec!["segmentation".to_string()],
+            state: "certified".to_string(),
+            locked: false,
+            provenance: prov,
+        }],
+    };
+    let digest = sha256_hex(&serde_json::to_string(&ont).unwrap_or_default());
+    ont.sha256 = Some(digest);
+    ont
 }

@@ -111,6 +111,19 @@ Run as a standard stateless Streamable HTTP MCP server (`POST /mcp`) plus REST J
 open-fabric-ontology --ontology "onelake://Finance Prod/Corp.Lakehouse/Files/ontology/v1" --http 127.0.0.1:8787
 ```
 
+## Business-User Visual App (`--ui` & Microsoft Fabric App)
+
+Open the built-in business-user web app straight from the single binary (or deploy the exact same React bundle inside Microsoft Fabric Apps using [`fabric-app/`](fabric-app/README.md)):
+
+```bash
+open-fabric-ontology --workspace "Finance Prod" --ontology "onelake://Finance Prod/Corp.Lakehouse/Files/ontology/v1" --ui
+```
+
+- **Map + live Ripple:** Search official metrics, follow plain-English semantic paths across models, and edit definitions in plain English to see affected metrics and models light up amber before publishing.
+- **To decide (Two Versions of the Truth):** Compare conflicting team definitions side by side, check live viewer-scoped figures on click (zero DAX queries on open), review quiet formula drift, and approve missing search synonyms in one click.
+- **Exact Publish & Go back:** Review every change individually, save named OneLake checkpoints with optimistic concurrency protection (`412` on concurrent edits), and restore previous versions anytime.
+- **Zero external cloud AI required:** Works 100% deterministically with AI off, supports optional in-tenant **Fabric Local AI** (Python UDF + on-demand Notebook), and lets external agents (Claude, Copilot Studio, Cursor, VS Code) connect through the 7 read-only MCP tools.
+
 ## 7 Read-Only MCP Tools
 
 ### Live Data Tools

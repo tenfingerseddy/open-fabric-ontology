@@ -9617,3 +9617,686 @@ acme:Rule1 a swrl:Imp ;
         "49g: mcp_tools_bytes must stay <= 3800 (got: {mcp_bytes_v18})"
     );
 }
+
+#[tokio::test]
+async fn check_50_app_api_exact_draft_and_embedded_ui() {
+    let (mock_url, mock_state) = start_mock_fabric(10).await;
+    let http_client = FabricClient::build_http_client().unwrap();
+    let auth = AuthProvider::with_static_token(http_client.clone(), "tok-app-u1", "app-user-1");
+    let fabric = FabricClient::with_bases(
+        http_client.clone(),
+        auth,
+        &format!("{mock_url}/v1"),
+        &format!("{mock_url}/v1.0/myorg"),
+    );
+
+    // Prepare a temporary local ontology file seeded from the built-in sample ontology,
+    // plus one locked metric bound to Finance_SM (Total Annual Cost) and one to Sales_SM (Net Revenue)
+    // so we can test conflicts, locked 423, graph-path, checkpoints, and on-click live figures.
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let cache_db = tmp_dir.path().join("app_cache.sqlite");
+    let cache = std::sync::Arc::new(LocalCache::open(&cache_db).unwrap());
+    let ont_path = tmp_dir.path().join("app_ontology.v1.json");
+
+    let mut base_ont = open_fabric_ontology::ontology::sample_app_ontology();
+    // Point sample models to our mock Fabric models so on-click live-figure & compare-live can run DAX
+    base_ont.models[0].model_id = "sm-fin".to_string();
+    base_ont.models[0].workspace_id = "ws-fin".to_string();
+    base_ont.models[0].workspace_name = "Finance Prod".to_string();
+    base_ont.models[0].name = "Finance_SM".to_string();
+    base_ont.models[1].model_id = "sm-sales".to_string();
+    base_ont.models[1].workspace_id = "ws-fin".to_string();
+    base_ont.models[1].workspace_name = "Finance Prod".to_string();
+    base_ont.models[1].name = "Sales_SM".to_string();
+    for c in &mut base_ont.concepts {
+        for b in &mut c.bindings {
+            if b.model_id == "sample-finance" {
+                b.model_id = "sm-fin".to_string();
+            } else if b.model_id == "sample-sales" {
+                b.model_id = "sm-sales".to_string();
+            }
+        }
+    }
+    for l in &mut base_ont.links {
+        if l.from.model_id == "sample-finance" {
+            l.from.model_id = "sm-fin".to_string();
+        } else if l.from.model_id == "sample-sales" {
+            l.from.model_id = "sm-sales".to_string();
+        }
+        if l.to.model_id == "sample-finance" {
+            l.to.model_id = "sm-fin".to_string();
+        } else if l.to.model_id == "sample-sales" {
+            l.to.model_id = "sm-sales".to_string();
+        }
+    }
+    base_ont.metrics[0].owner_model_id = Some("sm-fin".to_string());
+    base_ont.metrics[0].bindings[0].model_id = "sm-fin".to_string();
+    base_ont.metrics[0].bindings[0].table = "AssetCost".to_string();
+    base_ont.metrics[0].bindings[0].measure = "Total Annual Cost".to_string();
+    base_ont.metrics[1].owner_model_id = Some("sm-sales".to_string());
+    base_ont.metrics[1].bindings[0].model_id = "sm-sales".to_string();
+    base_ont.metrics[1].bindings[0].table = "Contract".to_string();
+    base_ont.metrics[1].bindings[0].measure = "Net Revenue".to_string();
+
+    // Add a protected (locked: true) board metric to test 423 Locked guard
+    let mut locked_metric = base_ont.metrics[0].clone();
+    locked_metric.id = "metric.gross_margin_board".to_string();
+    locked_metric.name = "Gross Margin Board".to_string();
+    locked_metric.state = "certified".to_string();
+    locked_metric.locked = true;
+    base_ont.metrics.push(locked_metric);
+    base_ont.sha256 = None;
+    let base_sha =
+        open_fabric_ontology::auth::sha256_hex(&serde_json::to_string(&base_ont).unwrap());
+    base_ont.sha256 = Some(base_sha.clone());
+    std::fs::write(&ont_path, serde_json::to_string_pretty(&base_ont).unwrap()).unwrap();
+
+    let engine = RouterEngine::new(fabric.clone(), cache.clone(), None)
+        .with_ontology_source(Some(OntologySource::LocalFile(ont_path.clone())));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = listener.local_addr().unwrap();
+    let app_base = format!("http://{app_addr}");
+    let app_router = build_router(engine.clone());
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, app_router).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+
+    // 50a. GET / and GET /ui serve embedded HTML with security headers
+    for path in ["/", "/ui"] {
+        let resp = client.get(format!("{app_base}{path}")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "50a: GET {path} returns 200");
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ct.contains("text/html"),
+            "50a: GET {path} serves text/html (got {ct})"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff"),
+            "50a: X-Content-Type-Options nosniff header set"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer"),
+            "50a: Referrer-Policy no-referrer header set"
+        );
+        let html = resp.text().await.unwrap();
+        assert!(
+            html.contains("<html") || html.contains("<!doctype html"),
+            "50a: embedded HTML returned"
+        );
+    }
+
+    // 50b. GET /v1/app/snapshot executes 0 DAX queries, returns ETag, and returns 304 on If-None-Match
+    let calls_before_snap = mock_state.query_calls.load(Ordering::SeqCst);
+    let snap_resp = client
+        .get(format!("{app_base}/v1/app/snapshot"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(snap_resp.status(), StatusCode::OK, "50b: snapshot 200 OK");
+    let etag_hdr = snap_resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert!(!etag_hdr.is_empty(), "50b: snapshot returns ETag header");
+    let snap: Value = snap_resp.json().await.unwrap();
+    assert_eq!(
+        mock_state.query_calls.load(Ordering::SeqCst),
+        calls_before_snap,
+        "50b: GET /v1/app/snapshot MUST execute 0 mock Fabric DAX queries"
+    );
+    let etag_v1 = snap["etag"].as_str().unwrap().to_string();
+    assert_eq!(snap["source"], "file");
+    assert_eq!(snap["ai"]["mode"], "fabric_local");
+    assert_eq!(snap["ai"]["externalMcpTools"], 7);
+    assert_eq!(snap["mcp"]["tools"].as_array().unwrap().len(), 7);
+    assert!(
+        !snap["conflicts"].as_array().unwrap().is_empty(),
+        "50b: conflict radar detected duplicate Net Sales conflict"
+    );
+    let snap_raw = serde_json::to_string(&snap).unwrap().to_lowercase();
+    assert!(
+        !snap_raw.contains("foundry") && !snap_raw.contains("azure_ai"),
+        "50b: zero Azure AI / Foundry Local fields in snapshot"
+    );
+
+    let not_mod = client
+        .get(format!("{app_base}/v1/app/snapshot"))
+        .header("If-None-Match", &etag_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        not_mod.status(),
+        StatusCode::NOT_MODIFIED,
+        "50b: matching If-None-Match returns 304 Not Modified"
+    );
+    assert_eq!(
+        mock_state.query_calls.load(Ordering::SeqCst),
+        calls_before_snap,
+        "50b: 304 snapshot still executes 0 DAX queries"
+    );
+
+    // 50c. POST /v1/ontology/plan-draft applies update_concept, upsert_rule, add_synonym
+    let plan_resp = client
+        .post(format!("{app_base}/v1/ontology/plan-draft"))
+        .header("Origin", &app_base)
+        .json(&json!({
+            "base_etag": etag_v1,
+            "patches": [
+                {
+                    "op": "update_concept",
+                    "id": "concept.enterprise_customer",
+                    "description": "Strategic enterprise customer with annual contract above A$250k.",
+                    "state": "certified"
+                },
+                {
+                    "op": "upsert_rule",
+                    "rule": {
+                        "id": "rule.board_cutoff",
+                        "name": "Board reporting cutoff",
+                        "statement": "Board numbers freeze on business day 3.",
+                        "namespace": "ns.finance",
+                        "scope": "metric",
+                        "targets": ["metric.net_sales_finance"],
+                        "severity": "must",
+                        "state": "certified"
+                    }
+                },
+                {
+                    "op": "add_synonym",
+                    "target_kind": "metric",
+                    "target_id": "metric.net_sales_finance",
+                    "synonym": "takings"
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plan_resp.status(), StatusCode::OK, "50c: plan-draft 200 OK");
+    let plan_body: Value = plan_resp.json().await.unwrap();
+    assert_eq!(plan_body["ok"], true);
+    assert_eq!(plan_body["validation"]["ok"], true);
+    let cand_sha_v2 = plan_body["candidate_sha256"].as_str().unwrap().to_string();
+    let plan_sha_v2 = plan_body["plan_sha256"].as_str().unwrap().to_string();
+    assert_eq!(cand_sha_v2.len(), 64, "50c: candidate_sha256 is 64-hex");
+    assert_eq!(plan_sha_v2.len(), 64, "50c: plan_sha256 is 64-hex");
+    assert!(plan_body["plan"]["risk_score"].is_number());
+    let aff_ids = plan_body["affected_ids"].as_array().unwrap();
+    assert!(
+        aff_ids.iter().any(|v| v == "metric.net_sales_finance"),
+        "50c: affected_ids includes metric.net_sales_finance"
+    );
+    assert!(
+        aff_ids.iter().any(|v| v == "rule.board_cutoff"),
+        "50c: affected_ids includes new rule.board_cutoff"
+    );
+    let summary_txt = plan_body["plain_summary"].as_str().unwrap();
+    assert!(
+        !summary_txt.is_empty() && !summary_txt.contains('\u{2014}') && !summary_txt.contains('\u{2013}'),
+        "50c: plain_summary is clean plain English without em/en dashes"
+    );
+
+    // 50d. POST /v1/ontology/publish-draft enforces 409 mismatch, publishes exact candidate with checkpoint,
+    // rejects stale base_etag with 412, and rejects locked modification without force_locked with 423.
+    let mismatch_409 = client
+        .post(format!("{app_base}/v1/ontology/publish-draft"))
+        .json(&json!({
+            "base_etag": etag_v1,
+            "candidate_sha256": cand_sha_v2,
+            "plan_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "checkpoint_name": "should-fail"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        mismatch_409.status(),
+        StatusCode::CONFLICT,
+        "50d: mismatched plan_sha256 rejected with 409"
+    );
+
+    // First save baseline checkpoint before publishing v2 so we can restore to v2 later too
+    let pub_v2_resp = client
+        .post(format!("{app_base}/v1/ontology/publish-draft"))
+        .header("Origin", &app_base)
+        .json(&json!({
+            "base_etag": etag_v1,
+            "candidate_sha256": cand_sha_v2,
+            "plan_sha256": plan_sha_v2,
+            "checkpoint_name": "q4-board-pack",
+            "checkpoint_note": "Added takings synonym and board cutoff rule.",
+            "creator": "Steward",
+            "force_locked": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pub_v2_resp.status(), StatusCode::OK, "50d: exact-draft publish succeeds");
+    let pub_v2: Value = pub_v2_resp.json().await.unwrap();
+    assert_eq!(pub_v2["ok"], true);
+    let etag_v2 = pub_v2["etag"].as_str().unwrap().to_string();
+    assert_eq!(etag_v2, cand_sha_v2, "50d: published exact reviewed candidate");
+    assert_eq!(pub_v2["checkpoint"]["name"], "q4-board-pack");
+
+    // Verify published file contains our edits and preserved unrelated items
+    let snap_v2: Value = client
+        .get(format!("{app_base}/v1/app/snapshot"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap_v2["etag"], etag_v2);
+    assert_eq!(snap_v2["checkpoints"].as_array().unwrap().len(), 1);
+    assert_eq!(snap_v2["checkpoints"][0]["name"], "q4-board-pack");
+    assert!(
+        snap_v2["ontology"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "rule.board_cutoff"),
+        "50d: upserted rule persisted"
+    );
+
+    // Plan a v3 draft on top of etag_v2, then test stale base_etag -> 412!
+    let plan_v3: Value = client
+        .post(format!("{app_base}/v1/ontology/plan-draft"))
+        .json(&json!({
+            "base_etag": etag_v2,
+            "patches": [
+                {
+                    "op": "add_synonym",
+                    "target_kind": "metric",
+                    "target_id": "metric.net_sales_finance",
+                    "synonym": "gross_minus_rebates"
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let stale_412_resp = client
+        .post(format!("{app_base}/v1/ontology/publish-draft"))
+        .json(&json!({
+            "base_etag": etag_v1,
+            "candidate_sha256": plan_v3["candidate_sha256"],
+            "plan_sha256": plan_v3["plan_sha256"],
+            "force_locked": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_412_resp.status(),
+        StatusCode::PRECONDITION_FAILED,
+        "50d: stale base_etag rejected with HTTP 412"
+    );
+    let stale_412_body: Value = stale_412_resp.json().await.unwrap();
+    assert_eq!(stale_412_body["error"], "conflict");
+    assert_eq!(stale_412_body["current_etag"], etag_v2);
+
+    // Plan a draft touching locked metric `metric.gross_margin_board` -> 423 without force_locked, 200 with force_locked
+    let plan_locked: Value = client
+        .post(format!("{app_base}/v1/ontology/plan-draft"))
+        .json(&json!({
+            "base_etag": etag_v2,
+            "patches": [
+                {
+                    "op": "update_metric",
+                    "id": "metric.gross_margin_board",
+                    "description": "Updated board margin wording."
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        plan_locked["protected_hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "metric.gross_margin_board"),
+        "50d: protected_hits flags locked metric"
+    );
+    let locked_423 = client
+        .post(format!("{app_base}/v1/ontology/publish-draft"))
+        .json(&json!({
+            "base_etag": etag_v2,
+            "candidate_sha256": plan_locked["candidate_sha256"],
+            "plan_sha256": plan_locked["plan_sha256"],
+            "force_locked": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        locked_423.status(),
+        StatusCode::LOCKED,
+        "50d: modifying locked item without force_locked returns HTTP 423"
+    );
+
+    let pub_v3_forced: Value = client
+        .post(format!("{app_base}/v1/ontology/publish-draft"))
+        .json(&json!({
+            "base_etag": etag_v2,
+            "candidate_sha256": plan_locked["candidate_sha256"],
+            "plan_sha256": plan_locked["plan_sha256"],
+            "checkpoint_name": "v3-board-edit",
+            "force_locked": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pub_v3_forced["ok"], true, "50d: force_locked=true publishes locked edit");
+    let etag_v3 = pub_v3_forced["etag"].as_str().unwrap().to_string();
+    assert_ne!(etag_v3, etag_v2);
+
+    // 50e. POST /v1/app/restore restores named checkpoint "q4-board-pack" cleanly (and rejects stale base_etag)
+    let bad_restore = client
+        .post(format!("{app_base}/v1/app/restore"))
+        .json(&json!({
+            "checkpoint_name": "q4-board-pack",
+            "base_etag": etag_v1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_restore.status(),
+        StatusCode::PRECONDITION_FAILED,
+        "50e: restore rejects stale base_etag with 412"
+    );
+
+    let restore_resp = client
+        .post(format!("{app_base}/v1/app/restore"))
+        .json(&json!({
+            "checkpoint_name": "q4-board-pack",
+            "base_etag": etag_v3
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restore_resp.status(), StatusCode::OK, "50e: restore 200 OK");
+    let restore_body: Value = restore_resp.json().await.unwrap();
+    assert_eq!(restore_body["ok"], true);
+    assert_eq!(restore_body["restored_from"], "q4-board-pack");
+    assert_eq!(restore_body["etag"], etag_v2);
+
+    // 50f. POST /v1/app/missing-word increments anonymous count without PII and suggests closest metric
+    let mw1: Value = client
+        .post(format!("{app_base}/v1/app/missing-word"))
+        .json(&json!({ "term": "Takings" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mw1["ok"], true);
+    assert_eq!(mw1["term"], "takings");
+    assert_eq!(mw1["count"], 1);
+    let mw2: Value = client
+        .post(format!("{app_base}/v1/app/missing-word"))
+        .json(&json!({ "term": "takings" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mw2["count"], 2);
+    let first_mw = &mw2["missingWords"][0];
+    assert_eq!(first_mw["term"], "takings");
+    assert_eq!(first_mw["count"], 2);
+    assert_eq!(first_mw["suggestedTargetId"], "metric.net_sales_finance");
+    assert_eq!(first_mw["suggestedTargetKind"], "metric");
+    let mw_raw = serde_json::to_string(&mw2).unwrap();
+    assert!(
+        !mw_raw.contains("app-user-1") && !mw_raw.contains("tok-app-u1"),
+        "50f: missing-word stores zero PII"
+    );
+
+    // 50g. POST /v1/app/graph-path returns exact semantic verbs & inverse_predicate + RDF export + on-click live figure
+    let gp: Value = client
+        .post(format!("{app_base}/v1/app/graph-path"))
+        .json(&json!({
+            "from": "concept.customer",
+            "to": "concept.product",
+            "max_hops": 4
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(gp["found"], true);
+    assert_eq!(gp["hops"], 2);
+    assert_eq!(gp["edges"][0]["predicate"], "places");
+    assert_eq!(gp["edges"][0]["inverse_predicate"], "is placed by");
+    assert_eq!(gp["edges"][0]["can_filter_cross_model"], true);
+    assert_eq!(gp["edges"][1]["predicate"], "contains");
+    assert_eq!(gp["edges"][1]["inverse_predicate"], "is contained in");
+
+    let ttl_resp = client
+        .get(format!("{app_base}/v1/app/export?format=turtle"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ttl_resp.status(), StatusCode::OK);
+    assert!(ttl_resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/turtle"));
+    let ttl_body = ttl_resp.text().await.unwrap();
+    assert!(ttl_body.contains("@prefix"));
+
+    let owl_resp = client
+        .get(format!("{app_base}/v1/app/export?format=owl"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(owl_resp.status(), StatusCode::OK);
+    assert!(owl_resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("application/rdf+xml"));
+
+    // Verify 0 DAX queries ran across snapshot, plan-draft, publish-draft, restore, missing-word, graph-path, and export!
+    assert_eq!(
+        mock_state.query_calls.load(Ordering::SeqCst),
+        calls_before_snap,
+        "50g: zero DAX queries ran until user clicks live-figure"
+    );
+
+    // On-click live-figure & compare-live run live DAX when explicitly clicked
+    let live_fig: Value = client
+        .post(format!("{app_base}/v1/app/live-figure"))
+        .json(&json!({ "metric_id": "metric.net_sales_finance" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(live_fig["ok"], true, "50g: on-click live-figure succeeds: {live_fig}");
+    assert_eq!(live_fig["metric_id"], "metric.net_sales_finance");
+    assert_eq!(live_fig["model_name"], "Finance_SM");
+    assert!(
+        mock_state.query_calls.load(Ordering::SeqCst) > calls_before_snap,
+        "50g: on-click live-figure executed live DAX"
+    );
+
+    let cmp_live: Value = client
+        .post(format!("{app_base}/v1/app/compare-live"))
+        .json(&json!({
+            "left_metric_id": "metric.net_sales_finance",
+            "right_metric_id": "metric.net_sales_sales"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cmp_live["ok"], true, "50g: compare-live succeeds: {cmp_live}");
+    assert!(cmp_live["note"]
+        .as_str()
+        .unwrap()
+        .contains("reconciliation measure"));
+
+    // 50h. Same-origin CSRF guard rejects cross-origin with 403, and non-loopback auth guard rejects missing Bearer with 401
+    for (ep, payload) in [
+        (
+            "/v1/ontology/plan-draft",
+            json!({ "base_etag": etag_v2, "patches": [] }),
+        ),
+        (
+            "/v1/ontology/publish-draft",
+            json!({ "base_etag": etag_v2, "candidate_sha256": "abc", "plan_sha256": "def" }),
+        ),
+        (
+            "/v1/app/restore",
+            json!({ "checkpoint_name": "q4-board-pack", "base_etag": etag_v2 }),
+        ),
+        ("/v1/app/missing-word", json!({ "term": "evil" })),
+    ] {
+        let csrf_403 = client
+            .post(format!("{app_base}{ep}"))
+            .header("Origin", "https://evil.example")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            csrf_403.status(),
+            StatusCode::FORBIDDEN,
+            "50h: cross-origin POST {ep} rejected with 403 Forbidden"
+        );
+    }
+
+    // Same-port localhost Origin is accepted on 127.0.0.1 bind
+    let localhost_origin = format!("http://localhost:{}", app_addr.port());
+    let ok_origin = client
+        .post(format!("{app_base}/v1/app/missing-word"))
+        .header("Origin", &localhost_origin)
+        .json(&json!({ "term": "turnover" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ok_origin.status(),
+        StatusCode::OK,
+        "50h: same-port localhost Origin accepted"
+    );
+
+    // Non-loopback bind detection & 401 auth guard
+    let (_, lo_ok) = open_fabric_ontology::http::parse_bind_addr("127.0.0.1:8787").unwrap();
+    assert!(lo_ok);
+    let (_, lo_host_ok) = open_fabric_ontology::http::parse_bind_addr("localhost:8787").unwrap();
+    assert!(lo_host_ok);
+    let (_, non_lo) = open_fabric_ontology::http::parse_bind_addr("0.0.0.0:8787").unwrap();
+    assert!(!non_lo);
+
+    let guarded_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let guarded_addr = guarded_listener.local_addr().unwrap();
+    let guarded_base = format!("http://{guarded_addr}");
+    let guarded_router = open_fabric_ontology::http::build_router_with_options(
+        engine.clone(),
+        open_fabric_ontology::http::HttpServerOptions {
+            serve_root_ui: true,
+            require_bearer_auth: true,
+            public_base_url: Some(guarded_base.clone()),
+        },
+    );
+    let guarded_handle = tokio::spawn(async move {
+        axum::serve(guarded_listener, guarded_router).await.unwrap();
+    });
+
+    let unauth_snap = client
+        .get(format!("{guarded_base}/v1/app/snapshot"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unauth_snap.status(),
+        StatusCode::UNAUTHORIZED,
+        "50h: non-loopback /v1/app/snapshot without Bearer returns 401"
+    );
+    let unauth_mcp = client
+        .post(format!("{guarded_base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unauth_mcp.status(),
+        StatusCode::UNAUTHORIZED,
+        "50h: non-loopback /mcp without Bearer returns 401"
+    );
+    let auth_snap = client
+        .get(format!("{guarded_base}/v1/app/snapshot"))
+        .header("Authorization", "Bearer tok-app-u1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        auth_snap.status(),
+        StatusCode::OK,
+        "50h: non-loopback /v1/app/snapshot with Bearer succeeds"
+    );
+    let ui_ok = client.get(format!("{guarded_base}/")).send().await.unwrap();
+    assert_eq!(
+        ui_ok.status(),
+        StatusCode::OK,
+        "50h: embedded UI shell remains accessible on non-loopback host"
+    );
+
+    // Zero-flag sample fallback mode works with 0 DAX queries
+    let empty_cache = std::sync::Arc::new(LocalCache::open_memory().unwrap());
+    let sample_eng = RouterEngine::new(fabric, empty_cache, None);
+    let before_sample = mock_state.query_calls.load(Ordering::SeqCst);
+    let sample_snap = sample_eng.app_snapshot("http://127.0.0.1:8787").await.unwrap();
+    assert_eq!(sample_snap["source"], "sample");
+    assert_eq!(
+        mock_state.query_calls.load(Ordering::SeqCst),
+        before_sample,
+        "50h: zero-flag sample snapshot executes 0 DAX queries"
+    );
+
+    guarded_handle.abort();
+    server_handle.abort();
+}

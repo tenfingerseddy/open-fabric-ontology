@@ -129,6 +129,67 @@ struct CachedOntologyEntry {
     checked_at: Instant,
 }
 
+/// Typed error returned by App & Exact-Draft APIs so `src/http.rs` maps exact HTTP status codes
+/// (`400`, `404`, `409`, `412`, `423`, `500`) without fragile string matching.
+#[derive(Clone, Debug)]
+pub enum AppApiError {
+    BadRequest(String),
+    NotFound(String),
+    Conflict(String),
+    PreconditionFailed {
+        message: String,
+        current_etag: String,
+    },
+    Locked {
+        message: String,
+        locked_items: Vec<String>,
+    },
+    Internal(String),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PublishDraftRequest {
+    pub base_etag: String,
+    pub candidate_sha256: String,
+    pub plan_sha256: String,
+    #[serde(default)]
+    pub checkpoint_name: Option<String>,
+    #[serde(default, alias = "description", alias = "note")]
+    pub checkpoint_note: Option<String>,
+    #[serde(default)]
+    pub creator: Option<String>,
+    #[serde(default)]
+    pub force_locked: bool,
+}
+
+#[derive(Clone, Debug)]
+struct StagedDraftCandidate {
+    #[allow(dead_code)]
+    candidate_sha256: String,
+    base_etag: String,
+    plan_sha256: String,
+    candidate_ontology: VirtualOntology,
+    plan: Value,
+    created_at: Instant,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalCheckpointRecord {
+    meta: onelake::CheckpointMeta,
+    ontology: VirtualOntology,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalCheckpointStore {
+    checkpoints: Vec<LocalCheckpointRecord>,
+}
+
+const MAX_STAGED_DRAFTS: usize = 64;
+const MAX_LOCAL_CHECKPOINTS: usize = 50;
+static LOCAL_WRITE_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SkippedModel {
     pub workspace: String,
@@ -141,6 +202,11 @@ type OntologyCache =
 type SpotlightCacheKey = (String, String, String, u64);
 type SpotlightCache = Arc<tokio::sync::RwLock<std::collections::HashMap<SpotlightCacheKey, Arc<vector::CompiledSpotlight>>>>;
 type SkippedModelsCache = Arc<tokio::sync::RwLock<std::collections::HashMap<String, Vec<SkippedModel>>>>;
+type StagedDraftStore =
+    Arc<std::sync::Mutex<std::collections::HashMap<String, StagedDraftCandidate>>>;
+type MissingWordStore = Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>;
+type MemCheckpointStore = Arc<tokio::sync::RwLock<Vec<LocalCheckpointRecord>>>;
+type AppScopeCache = Arc<tokio::sync::RwLock<Option<(String, Instant)>>>;
 
 #[derive(Clone)]
 pub struct RouterEngine {
@@ -151,6 +217,10 @@ pub struct RouterEngine {
     ontology_state: OntologyCache,
     spotlight_cache: SpotlightCache,
     last_skipped: SkippedModelsCache,
+    staged_drafts: StagedDraftStore,
+    missing_words: MissingWordStore,
+    mem_checkpoints: MemCheckpointStore,
+    app_scope_cache: AppScopeCache,
 }
 
 impl RouterEngine {
@@ -167,6 +237,10 @@ impl RouterEngine {
             ontology_state: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             spotlight_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             last_skipped: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            staged_drafts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            missing_words: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            mem_checkpoints: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            app_scope_cache: Arc::new(tokio::sync::RwLock::new(None)),
         }
     }
 
@@ -192,6 +266,10 @@ impl RouterEngine {
             ontology_state: self.ontology_state.clone(),
             spotlight_cache: self.spotlight_cache.clone(),
             last_skipped: self.last_skipped.clone(),
+            staged_drafts: self.staged_drafts.clone(),
+            missing_words: self.missing_words.clone(),
+            mem_checkpoints: self.mem_checkpoints.clone(),
+            app_scope_cache: Arc::new(tokio::sync::RwLock::new(None)),
         }
     }
 
@@ -4603,6 +4681,1099 @@ impl RouterEngine {
         res["elapsed_ms"] = json!(elapsed_ms(t0));
         Ok(res)
     }
+
+    // ========================================================================
+    // Open Fabric Ontology App & Exact-Draft Plan/Publish APIs (v1.9.0)
+    // ========================================================================
+
+    async fn app_scope_key(&self) -> String {
+        if self.ontology_source.is_some() {
+            return "shared".to_string();
+        }
+        {
+            let guard = self.app_scope_cache.read().await;
+            if let Some((ref key, ts)) = *guard {
+                if ts.elapsed().as_secs() < 60 {
+                    return key.clone();
+                }
+            }
+        }
+        let key = self
+            .fabric
+            .auth()
+            .user_hash()
+            .await
+            .unwrap_or_else(|_| "local-ui".to_string());
+        let mut guard = self.app_scope_cache.write().await;
+        *guard = Some((key.clone(), Instant::now()));
+        key
+    }
+
+    /// Load the active ontology and its normalized ETag WITHOUT issuing any Fabric DAX queries.
+    async fn load_app_state(
+        &self,
+        force_fresh: bool,
+        include_checkpoints: bool,
+    ) -> Result<
+        (
+            VirtualOntology,
+            String,
+            &'static str,
+            Option<String>,
+            Vec<onelake::CheckpointMeta>,
+        ),
+        AppApiError,
+    > {
+        if let Some(source) = &self.ontology_source {
+            match source {
+                OntologySource::LocalFile(path) => {
+                    let ont = if !force_fresh {
+                        let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+                        let cached = self.ontology_state.read().await.get("shared").cloned();
+                        match cached {
+                            Some(entry) if entry.mtime == mtime => entry.ontology,
+                            _ => {
+                                let loaded = ontology::load_ontology_file(path)
+                                    .map_err(|e| AppApiError::Internal(e.to_string()))?;
+                                let _ = self.cache.index_ontology_scoped("shared", &loaded);
+                                let etag = compute_ontology_etag(&loaded);
+                                self.ontology_state.write().await.insert(
+                                    "shared".to_string(),
+                                    CachedOntologyEntry {
+                                        version: loaded.version.clone(),
+                                        ontology: loaded.clone(),
+                                        mtime,
+                                        etag: Some(etag),
+                                        checked_at: Instant::now(),
+                                    },
+                                );
+                                loaded
+                            }
+                        }
+                    } else {
+                        let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+                        let loaded = ontology::load_ontology_file(path)
+                            .map_err(|e| AppApiError::Internal(e.to_string()))?;
+                        let _ = self.cache.index_ontology_scoped("shared", &loaded);
+                        let etag = compute_ontology_etag(&loaded);
+                        self.ontology_state.write().await.insert(
+                            "shared".to_string(),
+                            CachedOntologyEntry {
+                                version: loaded.version.clone(),
+                                ontology: loaded.clone(),
+                                mtime,
+                                etag: Some(etag),
+                                checked_at: Instant::now(),
+                            },
+                        );
+                        loaded
+                    };
+                    let etag = compute_ontology_etag(&ont);
+                    let cps = if include_checkpoints {
+                        read_local_checkpoints(path)
+                            .into_iter()
+                            .map(|r| r.meta)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    return Ok((ont, etag, "file", Some(path.display().to_string()), cps));
+                }
+                OntologySource::OneLakeBase { base_url } => {
+                    let cached = self.ontology_state.read().await.get("shared").cloned();
+                    let (ont, etag) = if !force_fresh {
+                        if let Some(ref entry) = cached {
+                            if entry.checked_at.elapsed().as_secs() < 15 {
+                                let et = entry
+                                    .etag
+                                    .as_deref()
+                                    .map(normalize_etag)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| compute_ontology_etag(&entry.ontology));
+                                (entry.ontology.clone(), et)
+                            } else {
+                                self.read_onelake_fresh(base_url, cached.as_ref()).await?
+                            }
+                        } else {
+                            self.read_onelake_fresh(base_url, None).await?
+                        }
+                    } else {
+                        self.read_onelake_fresh(base_url, None).await?
+                    };
+                    let cps = if include_checkpoints {
+                        match onelake::list_onelake_checkpoints(
+                            self.fabric.http(),
+                            self.fabric.auth(),
+                            base_url,
+                        )
+                        .await
+                        {
+                            Ok(val) => val
+                                .get("checkpoints")
+                                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                .unwrap_or_default(),
+                            Err(_) => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    return Ok((ont, etag, "onelake", Some(base_url.clone()), cps));
+                }
+                OntologySource::OneLakeFile { url } | OntologySource::HttpJson { url } => {
+                    let ont = self
+                        .current_ontology(force_fresh)
+                        .await
+                        .map_err(|e| AppApiError::Internal(e.to_string()))?;
+                    let etag = self
+                        .ontology_state
+                        .read()
+                        .await
+                        .get("shared")
+                        .and_then(|e| e.etag.as_deref())
+                        .map(normalize_etag)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| compute_ontology_etag(&ont));
+                    let src_kind = if matches!(source, OntologySource::OneLakeFile { .. }) {
+                        "onelake"
+                    } else {
+                        "file"
+                    };
+                    return Ok((ont, etag, src_kind, Some(url.clone()), Vec::new()));
+                }
+            }
+        }
+
+        // No --ontology source configured: use in-memory state, else cached SQLite models (0 DAX), else built-in sample
+        let scope = self.app_scope_key().await;
+        if let Some(entry) = self.ontology_state.read().await.get(&scope).cloned() {
+            let etag = entry
+                .etag
+                .as_deref()
+                .map(normalize_etag)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| compute_ontology_etag(&entry.ontology));
+            let src = if entry.ontology.models.iter().any(|m| m.workspace_id == "ws-sample") {
+                "sample"
+            } else {
+                "live"
+            };
+            let cps = if include_checkpoints {
+                self.mem_checkpoints
+                    .read()
+                    .await
+                    .iter()
+                    .map(|r| r.meta.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            return Ok((entry.ontology, etag, src, None, cps));
+        }
+
+        // Pure local SQLite read ONLY (zero Fabric API or DAX calls)
+        let cached_models = self
+            .cache
+            .load_models(&scope)
+            .ok()
+            .map(|ms| filter_by_ws(ms, self.workspace_filter.as_deref()))
+            .unwrap_or_default();
+        let (ont, src_kind) = if !cached_models.is_empty() {
+            let (drafted, _) = ontology::draft_from_models(&cached_models, None);
+            (drafted, "live")
+        } else {
+            (ontology::sample_app_ontology(), "sample")
+        };
+        let etag = compute_ontology_etag(&ont);
+        let _ = self.cache.index_ontology_scoped(&scope, &ont);
+        self.ontology_state.write().await.insert(
+            scope,
+            CachedOntologyEntry {
+                version: ont.version.clone(),
+                ontology: ont.clone(),
+                mtime: None,
+                etag: Some(etag.clone()),
+                checked_at: Instant::now(),
+            },
+        );
+        let cps = if include_checkpoints {
+            self.mem_checkpoints
+                .read()
+                .await
+                .iter()
+                .map(|r| r.meta.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok((ont, etag, src_kind, None, cps))
+    }
+
+    async fn read_onelake_fresh(
+        &self,
+        base_url: &str,
+        cached: Option<&CachedOntologyEntry>,
+    ) -> Result<(VirtualOntology, String), AppApiError> {
+        let res = onelake::read_onelake_v1(
+            self.fabric.http(),
+            self.fabric.auth(),
+            base_url,
+            cached.and_then(|e| e.etag.as_deref()),
+            cached.map(|e| e.version.as_str()),
+        )
+        .await
+        .map_err(|e| AppApiError::Internal(e.to_string()))?;
+        match res {
+            Some(RemoteOntologyRead::NotModified { etag }) => {
+                if let Some(mut entry) = cached.cloned() {
+                    entry.checked_at = Instant::now();
+                    if etag.is_some() {
+                        entry.etag = etag;
+                    }
+                    let norm_et = entry
+                        .etag
+                        .as_deref()
+                        .map(normalize_etag)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| compute_ontology_etag(&entry.ontology));
+                    let ont = entry.ontology.clone();
+                    self.ontology_state
+                        .write()
+                        .await
+                        .insert("shared".to_string(), entry);
+                    Ok((ont, norm_et))
+                } else {
+                    Err(AppApiError::Internal(
+                        "OneLake returned 304 Not Modified without a cached ontology".to_string(),
+                    ))
+                }
+            }
+            Some(RemoteOntologyRead::Loaded {
+                ontology: ont_box,
+                etag,
+                version,
+            }) => {
+                let ont = *ont_box;
+                let _ = self.cache.index_ontology_scoped("shared", &ont);
+                let norm_et = etag
+                    .as_deref()
+                    .map(normalize_etag)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| compute_ontology_etag(&ont));
+                self.ontology_state.write().await.insert(
+                    "shared".to_string(),
+                    CachedOntologyEntry {
+                        ontology: ont.clone(),
+                        mtime: None,
+                        etag,
+                        version,
+                        checked_at: Instant::now(),
+                    },
+                );
+                Ok((ont, norm_et))
+            }
+            None => Err(AppApiError::NotFound(format!(
+                "No shared ontology published yet at '{base_url}/current.json'"
+            ))),
+        }
+    }
+
+    fn build_missing_words_json(&self, ont: &VirtualOntology) -> Vec<Value> {
+        let mut entries: Vec<(String, u32)> = {
+            let guard = self.missing_words.lock().unwrap_or_else(|e| e.into_inner());
+            guard.iter().map(|(k, v)| (k.clone(), *v)).collect()
+        };
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        entries
+            .into_iter()
+            .map(|(term, count)| {
+                let (tid, tname, tkind) = rank_missing_word_suggestion(ont, &term);
+                json!({
+                    "term": term,
+                    "count": count,
+                    "suggestedTargetId": tid,
+                    "suggestedTargetName": tname,
+                    "suggestedTargetKind": tkind,
+                })
+            })
+            .collect()
+    }
+
+    /// `GET /v1/app/snapshot`: returns active ontology, conflicts, missing words, checkpoints,
+    /// and AI/MCP metadata with strictly 0 Fabric DAX queries.
+    pub async fn app_snapshot(&self, http_base: &str) -> Result<Value, AppApiError> {
+        let (ont, etag, source, source_path, checkpoints) =
+            self.load_app_state(false, true).await?;
+        let conflicts = ontology::detect_app_conflicts(&ont);
+        let missing_words = self.build_missing_words_json(&ont);
+        let workspace = self
+            .workspace_filter
+            .clone()
+            .or_else(|| ont.models.first().map(|m| m.workspace_name.clone()))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Workspace".to_string());
+
+        let ai_mode = match std::env::var("OFO_AI_MODE")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase()
+            .as_str()
+        {
+            "off" => "off",
+            _ => "fabric_local",
+        };
+        let udf_configured = std::env::var("OFO_UDF_URL")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let notebook_configured = std::env::var("OFO_NOTEBOOK_URL")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let mcp_endpoint = format!("{}/mcp", http_base.trim_end_matches('/'));
+
+        Ok(json!({
+            "etag": etag,
+            "version": ont.version,
+            "source": source,
+            "sourcePath": source_path,
+            "workspace": workspace,
+            "ontology": ont,
+            "conflicts": conflicts,
+            "missingWords": missing_words,
+            "checkpoints": checkpoints,
+            "ai": {
+                "mode": ai_mode,
+                "udfConfigured": udf_configured,
+                "notebookConfigured": notebook_configured,
+                "externalMcpTools": 7,
+            },
+            "mcp": {
+                "httpEndpoint": mcp_endpoint,
+                "tools": [
+                    "discover",
+                    "peek",
+                    "query",
+                    "explain",
+                    "ontology_search",
+                    "ontology_resolve",
+                    "ontology_lineage"
+                ],
+            }
+        }))
+    }
+
+    /// `POST /v1/ontology/plan-draft`: applies allowlisted patches to a clone of the current
+    /// ontology, validates, computes change plan + plain summary, and stages the exact candidate
+    /// in a bounded (max 64) in-memory store for `publish_draft`.
+    pub async fn plan_draft(
+        &self,
+        base_etag: &str,
+        patches: Vec<ontology::OntologyDraftPatch>,
+    ) -> Result<Value, AppApiError> {
+        let (base_ont, current_etag, _, _, _) = self.load_app_state(true, false).await?;
+        let req_etag = normalize_etag(base_etag);
+        if !req_etag.is_empty() && req_etag != current_etag {
+            return Err(AppApiError::PreconditionFailed {
+                message: "Someone published a newer version".to_string(),
+                current_etag,
+            });
+        }
+
+        let candidate = ontology::apply_draft_patches(&base_ont, &patches)
+            .map_err(|e| AppApiError::BadRequest(e.to_string()))?;
+        let validation = ontology::validate_ontology(&candidate);
+        let plan = ontology::plan_ontology_change(&base_ont, &candidate);
+        let plan_sha256 = plan["plan_sha256"].as_str().unwrap_or("").to_string();
+        let candidate_sha256 = compute_ontology_etag(&candidate);
+        let (affected_ids, affected_models, protected_hits, plain_summary) =
+            ontology::summarize_plan_plain(&plan, &candidate);
+
+        if validation.ok {
+            let mut guard = self.staged_drafts.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MAX_STAGED_DRAFTS && !guard.contains_key(&candidate_sha256) {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.created_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+            guard.insert(
+                candidate_sha256.clone(),
+                StagedDraftCandidate {
+                    candidate_sha256: candidate_sha256.clone(),
+                    base_etag: current_etag.clone(),
+                    plan_sha256: plan_sha256.clone(),
+                    candidate_ontology: candidate,
+                    plan: plan.clone(),
+                    created_at: Instant::now(),
+                },
+            );
+        }
+
+        Ok(json!({
+            "ok": validation.ok,
+            "base_etag": current_etag,
+            "candidate_sha256": candidate_sha256,
+            "plan_sha256": plan_sha256,
+            "validation": {
+                "ok": validation.ok,
+                "errors": validation.errors,
+                "warnings": validation.warnings,
+            },
+            "plan": plan,
+            "affected_ids": affected_ids,
+            "affected_models": affected_models,
+            "protected_hits": protected_hits,
+            "plain_summary": plain_summary,
+        }))
+    }
+
+    /// `POST /v1/ontology/publish-draft`: publishes the EXACT reviewed candidate staged by
+    /// `plan_draft`. Enforces strict `409` on unknown/mismatched hashes, `412` on stale
+    /// `base_etag` (never silently adopts a newer ETag), and `423` on locked items without
+    /// `force_locked: true`.
+    pub async fn publish_draft(&self, req: PublishDraftRequest) -> Result<Value, AppApiError> {
+        let cand_sha = req.candidate_sha256.trim().to_string();
+        let plan_sha = req.plan_sha256.trim().to_string();
+        if cand_sha.is_empty() || plan_sha.is_empty() {
+            return Err(AppApiError::Conflict(
+                "candidate_sha256 and plan_sha256 are required.".to_string(),
+            ));
+        }
+
+        let staged = {
+            let guard = self.staged_drafts.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(&cand_sha).cloned()
+        }
+        .ok_or_else(|| {
+            AppApiError::Conflict(
+                "Draft candidate not found or expired. Re-run plan-draft before publishing."
+                    .to_string(),
+            )
+        })?;
+
+        if staged.plan_sha256 != plan_sha {
+            return Err(AppApiError::Conflict(
+                "plan_sha256 does not match the reviewed draft plan.".to_string(),
+            ));
+        }
+
+        let (cur_ont, current_etag, _, _, _) = self.load_app_state(true, false).await?;
+        let req_etag = normalize_etag(&req.base_etag);
+        if req_etag.is_empty() || req_etag != current_etag || staged.base_etag != current_etag {
+            return Err(AppApiError::PreconditionFailed {
+                message: "Someone published a newer version".to_string(),
+                current_etag,
+            });
+        }
+
+        let validation = ontology::validate_ontology(&staged.candidate_ontology);
+        if !validation.ok {
+            return Err(AppApiError::BadRequest(format!(
+                "Draft failed validation: {}",
+                validation.errors.join("; ")
+            )));
+        }
+
+        let fresh_plan = ontology::plan_ontology_change(&cur_ont, &staged.candidate_ontology);
+        let mut locked_items: Vec<String> = staged.plan["locked_violations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(fresh_plan["locked_violations"].as_array().into_iter().flatten())
+            .filter_map(|v| v.as_str().map(ToString::to_string))
+            .collect();
+        locked_items.sort();
+        locked_items.dedup();
+        if !locked_items.is_empty() && !req.force_locked {
+            return Err(AppApiError::Locked {
+                message: format!(
+                    "{} protected item(s) modified or removed. Confirm force_locked to publish.",
+                    locked_items.len()
+                ),
+                locked_items,
+            });
+        }
+
+        let cp_name = req
+            .checkpoint_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(validate_local_checkpoint_name)
+            .transpose()
+            .map_err(AppApiError::BadRequest)?;
+        let cp_note = req
+            .checkpoint_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let cp_creator = req
+            .creator
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let ont = staged.candidate_ontology;
+        let ont_sha = compute_ontology_etag(&ont);
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        let (new_etag, recorded_cp): (String, Option<onelake::CheckpointMeta>) =
+            match &self.ontology_source {
+                Some(OntologySource::LocalFile(path)) => {
+                    atomic_write_ontology_file(path, &ont)
+                        .map_err(|e| AppApiError::Internal(e.to_string()))?;
+                    let cp_meta = if let Some(name) = cp_name {
+                        let meta = onelake::CheckpointMeta {
+                            name,
+                            version: ont.version.clone(),
+                            sha256: ont_sha.clone(),
+                            created_at: now.clone(),
+                            creator: cp_creator.or_else(|| Some("Steward".to_string())),
+                            description: cp_note,
+                        };
+                        upsert_local_checkpoint(path, meta.clone(), ont.clone())
+                            .map_err(|e| AppApiError::Internal(e.to_string()))?;
+                        Some(meta)
+                    } else {
+                        None
+                    };
+                    let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+                    let _ = self.cache.index_ontology_scoped("shared", &ont);
+                    self.ontology_state.write().await.insert(
+                        "shared".to_string(),
+                        CachedOntologyEntry {
+                            version: ont.version.clone(),
+                            ontology: ont.clone(),
+                            mtime,
+                            etag: Some(ont_sha.clone()),
+                            checked_at: Instant::now(),
+                        },
+                    );
+                    (ont_sha.clone(), cp_meta)
+                }
+                Some(OntologySource::OneLakeBase { base_url }) => {
+                    let receipt = onelake::publish_onelake_v1_with_checkpoint(
+                        self.fabric.http(),
+                        self.fabric.auth(),
+                        base_url,
+                        &ont,
+                        None,
+                        cp_creator.as_deref().unwrap_or("open-fabric-ontology-app"),
+                        cp_name.as_deref(),
+                        cp_note.as_deref(),
+                        cp_creator.as_deref(),
+                    )
+                    .await
+                    .map_err(|e| {
+                        let msg = e.to_string();
+                        if msg.contains("412") {
+                            AppApiError::PreconditionFailed {
+                                message: "Someone published a newer version".to_string(),
+                                current_etag: current_etag.clone(),
+                            }
+                        } else {
+                            AppApiError::Internal(msg)
+                        }
+                    })?;
+                    let raw_et = receipt["etag"].as_str().map(ToString::to_string);
+                    let norm_et = raw_et
+                        .as_deref()
+                        .map(normalize_etag)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| ont_sha.clone());
+                    let _ = self.cache.index_ontology_scoped("shared", &ont);
+                    self.ontology_state.write().await.insert(
+                        "shared".to_string(),
+                        CachedOntologyEntry {
+                            version: ont.version.clone(),
+                            ontology: ont.clone(),
+                            mtime: None,
+                            etag: raw_et,
+                            checked_at: Instant::now(),
+                        },
+                    );
+                    let cp_meta = receipt
+                        .get("checkpoint")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    (norm_et, cp_meta)
+                }
+                Some(OntologySource::OneLakeFile { .. }) | Some(OntologySource::HttpJson { .. }) => {
+                    return Err(AppApiError::BadRequest(
+                        "Single remote JSON URL is read-only; point --ontology to a OneLake v1 folder or local file to publish.".to_string(),
+                    ));
+                }
+                None => {
+                    let scope = self.app_scope_key().await;
+                    let _ = self.cache.index_ontology_scoped(&scope, &ont);
+                    self.ontology_state.write().await.insert(
+                        scope,
+                        CachedOntologyEntry {
+                            version: ont.version.clone(),
+                            ontology: ont.clone(),
+                            mtime: None,
+                            etag: Some(ont_sha.clone()),
+                            checked_at: Instant::now(),
+                        },
+                    );
+                    let cp_meta = if let Some(name) = cp_name {
+                        let meta = onelake::CheckpointMeta {
+                            name,
+                            version: ont.version.clone(),
+                            sha256: ont_sha.clone(),
+                            created_at: now.clone(),
+                            creator: cp_creator.or_else(|| Some("Steward".to_string())),
+                            description: cp_note,
+                        };
+                        let mut cps = self.mem_checkpoints.write().await;
+                        cps.retain(|c| !c.meta.name.eq_ignore_ascii_case(&meta.name));
+                        cps.push(LocalCheckpointRecord {
+                            meta: meta.clone(),
+                            ontology: ont.clone(),
+                        });
+                        if cps.len() > MAX_LOCAL_CHECKPOINTS {
+                            let drop_n = cps.len() - MAX_LOCAL_CHECKPOINTS;
+                            cps.drain(0..drop_n);
+                        }
+                        Some(meta)
+                    } else {
+                        None
+                    };
+                    (ont_sha.clone(), cp_meta)
+                }
+            };
+
+        {
+            let mut guard = self.staged_drafts.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&cand_sha);
+        }
+
+        Ok(json!({
+            "ok": true,
+            "version": ont.version,
+            "etag": new_etag,
+            "sha256": ont_sha,
+            "checkpoint": recorded_cp,
+        }))
+    }
+
+    /// `POST /v1/app/restore`: restores a named checkpoint (local file sibling store,
+    /// OneLake `rollback_onelake_v1`, or in-memory store) with strict `base_etag` check.
+    pub async fn restore_checkpoint(
+        &self,
+        checkpoint_name: &str,
+        base_etag: &str,
+    ) -> Result<Value, AppApiError> {
+        let cp_name = checkpoint_name.trim();
+        if cp_name.is_empty() {
+            return Err(AppApiError::BadRequest(
+                "checkpoint_name cannot be empty.".to_string(),
+            ));
+        }
+
+        let (_, current_etag, _, _, _) = self.load_app_state(true, false).await?;
+        let req_etag = normalize_etag(base_etag);
+        if !req_etag.is_empty() && req_etag != current_etag {
+            return Err(AppApiError::PreconditionFailed {
+                message: "Someone published a newer version".to_string(),
+                current_etag,
+            });
+        }
+
+        match &self.ontology_source {
+            Some(OntologySource::LocalFile(path)) => {
+                let records = read_local_checkpoints(path);
+                let rec = records
+                    .iter()
+                    .find(|r| r.meta.name == cp_name)
+                    .or_else(|| records.iter().find(|r| r.meta.name.eq_ignore_ascii_case(cp_name)))
+                    .ok_or_else(|| {
+                        AppApiError::NotFound(format!("Checkpoint '{cp_name}' not found."))
+                    })?;
+                let restored = rec.ontology.clone();
+                let matched_name = rec.meta.name.clone();
+                atomic_write_ontology_file(path, &restored)
+                    .map_err(|e| AppApiError::Internal(e.to_string()))?;
+                let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+                let new_etag = compute_ontology_etag(&restored);
+                let _ = self.cache.index_ontology_scoped("shared", &restored);
+                self.ontology_state.write().await.insert(
+                    "shared".to_string(),
+                    CachedOntologyEntry {
+                        version: restored.version.clone(),
+                        ontology: restored.clone(),
+                        mtime,
+                        etag: Some(new_etag.clone()),
+                        checked_at: Instant::now(),
+                    },
+                );
+                Ok(json!({
+                    "ok": true,
+                    "restored_from": matched_name,
+                    "version": restored.version,
+                    "etag": new_etag,
+                }))
+            }
+            Some(OntologySource::OneLakeBase { base_url }) => {
+                let (restored, receipt) = onelake::rollback_onelake_v1(
+                    self.fabric.http(),
+                    self.fabric.auth(),
+                    base_url,
+                    Some(cp_name),
+                    "open-fabric-ontology-app",
+                )
+                .await
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    if msg.contains("412") {
+                        AppApiError::PreconditionFailed {
+                            message: "Someone published a newer version".to_string(),
+                            current_etag: current_etag.clone(),
+                        }
+                    } else if msg.contains("not readable") || msg.contains("not found") {
+                        AppApiError::NotFound(msg)
+                    } else {
+                        AppApiError::Internal(msg)
+                    }
+                })?;
+                let raw_et = receipt["etag"].as_str().map(ToString::to_string);
+                let new_etag = raw_et
+                    .as_deref()
+                    .map(normalize_etag)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| compute_ontology_etag(&restored));
+                let _ = self.cache.index_ontology_scoped("shared", &restored);
+                self.ontology_state.write().await.insert(
+                    "shared".to_string(),
+                    CachedOntologyEntry {
+                        version: restored.version.clone(),
+                        ontology: restored.clone(),
+                        mtime: None,
+                        etag: raw_et,
+                        checked_at: Instant::now(),
+                    },
+                );
+                Ok(json!({
+                    "ok": true,
+                    "restored_from": receipt["restored_from_checkpoint"]
+                        .as_str()
+                        .unwrap_or(cp_name),
+                    "version": restored.version,
+                    "etag": new_etag,
+                }))
+            }
+            Some(OntologySource::OneLakeFile { .. }) | Some(OntologySource::HttpJson { .. }) => {
+                Err(AppApiError::BadRequest(
+                    "Single remote JSON URL is read-only and does not support checkpoint restore."
+                        .to_string(),
+                ))
+            }
+            None => {
+                let rec_opt = {
+                    let cps = self.mem_checkpoints.read().await;
+                    cps.iter()
+                        .find(|r| r.meta.name == cp_name)
+                        .or_else(|| cps.iter().find(|r| r.meta.name.eq_ignore_ascii_case(cp_name)))
+                        .cloned()
+                };
+                let rec = rec_opt.ok_or_else(|| {
+                    AppApiError::NotFound(format!("Checkpoint '{cp_name}' not found."))
+                })?;
+                let restored = rec.ontology;
+                let new_etag = compute_ontology_etag(&restored);
+                let scope = self.app_scope_key().await;
+                let _ = self.cache.index_ontology_scoped(&scope, &restored);
+                self.ontology_state.write().await.insert(
+                    scope,
+                    CachedOntologyEntry {
+                        version: restored.version.clone(),
+                        ontology: restored.clone(),
+                        mtime: None,
+                        etag: Some(new_etag.clone()),
+                        checked_at: Instant::now(),
+                    },
+                );
+                Ok(json!({
+                    "ok": true,
+                    "restored_from": rec.meta.name,
+                    "version": restored.version,
+                    "etag": new_etag,
+                }))
+            }
+        }
+    }
+
+    /// `POST /v1/app/live-figure`: on-click live DAX measure lookup for a single ontology metric.
+    pub async fn app_live_figure(&self, metric_id: &str) -> Result<Value, AppApiError> {
+        let mid = metric_id.trim();
+        if mid.is_empty() {
+            return Err(AppApiError::BadRequest("metric_id is required.".to_string()));
+        }
+        let (ont, _, _, _, _) = self.load_app_state(false, false).await?;
+        let metric = ont
+            .metrics
+            .iter()
+            .find(|m| m.id == mid)
+            .or_else(|| ont.metrics.iter().find(|m| m.name.eq_ignore_ascii_case(mid)))
+            .ok_or_else(|| AppApiError::NotFound(format!("Metric '{mid}' not found.")))?;
+        let binding = metric
+            .bindings
+            .iter()
+            .find(|b| b.role.eq_ignore_ascii_case("canonical"))
+            .or_else(|| {
+                metric.owner_model_id.as_deref().and_then(|oid| {
+                    metric
+                        .bindings
+                        .iter()
+                        .find(|b| b.model_id.eq_ignore_ascii_case(oid))
+                })
+            })
+            .or_else(|| metric.bindings.first())
+            .ok_or_else(|| {
+                AppApiError::BadRequest(format!("Metric '{}' has no model binding.", metric.id))
+            })?;
+
+        let model_name = ont
+            .models
+            .iter()
+            .find(|m| m.model_id.eq_ignore_ascii_case(&binding.model_id))
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| binding.model_id.clone());
+
+        let spec = SingleQuerySpec {
+            model: model_name.clone(),
+            measures: vec![binding.measure.clone()],
+            ..Default::default()
+        };
+        let batch = self
+            .query_batch(vec![spec])
+            .await
+            .map_err(|e| AppApiError::BadRequest(e.to_string()))?;
+
+        let first_res = batch
+            .get("results")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .unwrap_or(&batch);
+        if let Some(err_msg) = first_res.get("error").and_then(|v| v.as_str()) {
+            return Err(AppApiError::BadRequest(err_msg.to_string()));
+        }
+        if first_res.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            return Err(AppApiError::BadRequest("Live query failed".to_string()));
+        }
+
+        let val = first_res
+            .get("rows")
+            .and_then(|v| v.as_array())
+            .and_then(|rows| rows.first())
+            .and_then(|row| extract_measure_value(row, &binding.measure))
+            .unwrap_or(Value::Null);
+        let formatted = format_live_figure(&val, metric.unit.as_deref());
+        let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        Ok(json!({
+            "ok": true,
+            "metric_id": metric.id,
+            "value": val,
+            "formatted": formatted,
+            "model_name": model_name,
+            "measure": binding.measure,
+            "checked_at": checked_at,
+        }))
+    }
+
+    /// `POST /v1/app/compare-live`: on-click concurrent live comparison of two ontology metrics.
+    pub async fn app_compare_live(
+        &self,
+        left_metric_id: &str,
+        right_metric_id: &str,
+    ) -> Result<Value, AppApiError> {
+        let (left_res, right_res) = tokio::join!(
+            self.app_live_figure(left_metric_id),
+            self.app_live_figure(right_metric_id)
+        );
+        let left = left_res?;
+        let right = right_res?;
+        Ok(json!({
+            "ok": true,
+            "left": left,
+            "right": right,
+            "note": "Live figures checked under your access permissions. Exact variance attribution requires a reconciliation measure.",
+        }))
+    }
+
+    /// `POST /v1/app/missing-word`: increments anonymous term count (zero PII) and ranks the
+    /// closest existing metric or concept locally (zero DAX queries).
+    pub async fn record_missing_word(&self, term: &str) -> Result<Value, AppApiError> {
+        let normalized = term.trim().to_lowercase();
+        if normalized.is_empty() {
+            return Err(AppApiError::BadRequest("term cannot be empty.".to_string()));
+        }
+        if normalized.len() > 120 {
+            return Err(AppApiError::BadRequest(
+                "term exceeds 120-character limit.".to_string(),
+            ));
+        }
+        let count = {
+            let mut guard = self.missing_words.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entry(normalized.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        let (ont, _, _, _, _) = self.load_app_state(false, false).await?;
+        let missing_words = self.build_missing_words_json(&ont);
+        Ok(json!({
+            "ok": true,
+            "term": normalized,
+            "count": count,
+            "missingWords": missing_words,
+        }))
+    }
+
+    /// `POST /v1/app/graph-path`: returns shortest semantic path between two ontology objects
+    /// with exact predicates, inverse predicates, cross-model filterability, and descriptions.
+    pub async fn app_graph_path(
+        &self,
+        from: &str,
+        to: &str,
+        max_hops: Option<usize>,
+    ) -> Result<Value, AppApiError> {
+        let from_t = from.trim();
+        let to_t = to.trim();
+        if from_t.is_empty() || to_t.is_empty() {
+            return Err(AppApiError::BadRequest(
+                "Both 'from' and 'to' are required.".to_string(),
+            ));
+        }
+        let (ont, _, _, _, _) = self.load_app_state(false, false).await?;
+        let graph = ontology::OntologyGraph::build(&ont);
+        let raw = graph.shortest_path(&ont, from_t, to_t, max_hops.unwrap_or(4));
+        if !raw["reachable"].as_bool().unwrap_or(false) {
+            return Ok(json!({
+                "found": false,
+                "hops": 0,
+                "nodes": [],
+                "edges": [],
+            }));
+        }
+
+        let mut nodes: Vec<Value> = Vec::new();
+        let mut seen_nodes: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some(f_node) = raw.get("from").filter(|v| v.is_object()) {
+            if let Some(id) = f_node["id"].as_str() {
+                seen_nodes.insert(id.to_string());
+            }
+            nodes.push(f_node.clone());
+        }
+
+        let mut edges: Vec<Value> = Vec::new();
+        if let Some(steps) = raw.get("path").and_then(|v| v.as_array()) {
+            for step in steps {
+                let s_from = step["from"].as_str().unwrap_or("");
+                let s_to = step["to"].as_str().unwrap_or("");
+                let s_from_name = step["from_name"].as_str().unwrap_or(s_from);
+                let s_to_name = step["to_name"].as_str().unwrap_or(s_to);
+                let s_pred = step["predicate"].as_str().unwrap_or("related_to");
+                let s_kind = step["edge_kind"].as_str().unwrap_or("");
+                let link_id = step["link_id"].as_str();
+
+                if !s_to.is_empty() && seen_nodes.insert(s_to.to_string()) {
+                    let kind = infer_node_kind(&ont, s_to);
+                    nodes.push(json!({
+                        "id": s_to,
+                        "kind": kind,
+                        "name": s_to_name,
+                    }));
+                }
+
+                let (inverse_predicate, can_filter_cross_model, description) = if let Some(lid) =
+                    link_id
+                {
+                    if let Some(link) = ont.links.iter().find(|l| l.id == lid) {
+                        let is_reverse = link
+                            .to_concept_id
+                            .as_deref()
+                            .map(|tc| tc == s_from)
+                            .unwrap_or(false)
+                            && link
+                                .from_concept_id
+                                .as_deref()
+                                .map(|fc| fc == s_to)
+                                .unwrap_or(false);
+                        let inv = if is_reverse {
+                            link.predicate
+                                .clone()
+                                .unwrap_or_else(|| "related_to".to_string())
+                        } else {
+                            link.inverse_predicate
+                                .clone()
+                                .unwrap_or_else(|| default_inverse_predicate(s_pred))
+                        };
+                        let desc = if link.description.trim().is_empty() {
+                            format!("{s_from_name} {s_pred} {s_to_name}")
+                        } else {
+                            link.description.clone()
+                        };
+                        (inv, link.join_safety == "safe_treatas", desc)
+                    } else {
+                        (
+                            default_inverse_predicate(s_pred),
+                            false,
+                            format!("{s_from_name} {s_pred} {s_to_name}"),
+                        )
+                    }
+                } else {
+                    let inv = match (s_kind, s_pred) {
+                        ("inheritance", "extends") => "specialized_by".to_string(),
+                        ("inheritance", "specialized_by") => "extends".to_string(),
+                        ("binding", "measured_by") => "measures".to_string(),
+                        ("binding", "measures") => "measured_by".to_string(),
+                        ("binding", "bound_in") => "contains".to_string(),
+                        ("rule", "governed_by") => "governs".to_string(),
+                        ("rule", "governs") => "governed_by".to_string(),
+                        _ => default_inverse_predicate(s_pred),
+                    };
+                    (inv, false, format!("{s_from_name} {s_pred} {s_to_name}"))
+                };
+
+                edges.push(json!({
+                    "from": s_from,
+                    "to": s_to,
+                    "predicate": s_pred,
+                    "inverse_predicate": inverse_predicate,
+                    "can_filter_cross_model": can_filter_cross_model,
+                    "description": description,
+                }));
+            }
+        }
+
+        Ok(json!({
+            "found": true,
+            "hops": edges.len(),
+            "nodes": nodes,
+            "edges": edges,
+        }))
+    }
+
+    /// `GET /v1/app/export?format=turtle|owl`: returns raw W3C Turtle or OWL RDF/XML of active ontology.
+    pub async fn app_export_rdf(&self, format: &str) -> Result<(String, &'static str), AppApiError> {
+        let (ont, _, _, _, _) = self.load_app_state(false, false).await?;
+        match format.trim().to_lowercase().as_str() {
+            "" | "turtle" | "ttl" => Ok((
+                ontology::export_turtle(&ont),
+                "text/turtle; charset=utf-8",
+            )),
+            "owl" | "rdf" | "xml" => Ok((
+                ontology::export_owl_xml(&ont),
+                "application/rdf+xml; charset=utf-8",
+            )),
+            other => Err(AppApiError::BadRequest(format!(
+                "Unsupported export format '{other}'. Use 'turtle' or 'owl'."
+            ))),
+        }
+    }
 }
 
 fn compact_applicable_rules(
@@ -5246,4 +6417,320 @@ fn parse_fused_explain_rows(
         single_results,
         var_results,
     })
+}
+
+fn compute_ontology_etag(ont: &VirtualOntology) -> String {
+    if let Some(sha) = ont.sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return sha.to_string();
+    }
+    sha256_hex(&serde_json::to_string(ont).unwrap_or_default())
+}
+
+pub fn normalize_etag(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("W/").or_else(|| s.strip_prefix("w/")) {
+        s = rest.trim();
+    }
+    s.trim_matches('"').trim().to_string()
+}
+
+fn validate_local_checkpoint_name(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Checkpoint name cannot be empty.".to_string());
+    }
+    if trimmed.len() > 80 {
+        return Err(format!("Checkpoint name '{trimmed}' exceeds 80-character limit."));
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(format!(
+            "Invalid checkpoint name '{trimmed}': must not contain '/', '\\\\', '..', or control characters."
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn checkpoint_sidecar_path(ont_path: &std::path::Path) -> PathBuf {
+    let mut os = ont_path.as_os_str().to_os_string();
+    os.push(".checkpoints.json");
+    PathBuf::from(os)
+}
+
+fn atomic_write_json_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let nonce = LOCAL_WRITE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp-{}-{nonce}", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_os);
+    std::fs::write(&tmp_path, bytes)?;
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+fn atomic_write_ontology_file(path: &std::path::Path, ont: &VirtualOntology) -> Result<()> {
+    let val = serde_json::to_value(ont)?;
+    onelake::assert_metadata_only(&val)?;
+    let bytes = serde_json::to_vec_pretty(ont)?;
+    atomic_write_json_bytes(path, &bytes)
+}
+
+fn read_local_checkpoints(ont_path: &std::path::Path) -> Vec<LocalCheckpointRecord> {
+    let cp_path = checkpoint_sidecar_path(ont_path);
+    let Ok(raw) = std::fs::read_to_string(&cp_path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<LocalCheckpointStore>(&raw)
+        .map(|s| s.checkpoints)
+        .unwrap_or_default()
+}
+
+fn upsert_local_checkpoint(
+    ont_path: &std::path::Path,
+    meta: onelake::CheckpointMeta,
+    ontology: VirtualOntology,
+) -> Result<()> {
+    let cp_path = checkpoint_sidecar_path(ont_path);
+    let mut store = LocalCheckpointStore {
+        checkpoints: read_local_checkpoints(ont_path),
+    };
+    store
+        .checkpoints
+        .retain(|c| !c.meta.name.eq_ignore_ascii_case(&meta.name));
+    store
+        .checkpoints
+        .push(LocalCheckpointRecord { meta, ontology });
+    if store.checkpoints.len() > MAX_LOCAL_CHECKPOINTS {
+        let drop_n = store.checkpoints.len() - MAX_LOCAL_CHECKPOINTS;
+        store.checkpoints.drain(0..drop_n);
+    }
+    let bytes = serde_json::to_vec_pretty(&store)?;
+    atomic_write_json_bytes(&cp_path, &bytes)
+}
+
+fn rank_missing_word_suggestion(
+    ont: &VirtualOntology,
+    term: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let q = term.trim().to_lowercase();
+    if q.is_empty() {
+        return (None, None, None);
+    }
+
+    // 1. Direct deterministic ontology resolution if already known
+    let resolved = ontology::resolve_term(ont, &q, None);
+    if resolved["found"].as_bool().unwrap_or(false) {
+        if let Some(obj) = resolved.get("resolved").filter(|v| v.is_object()) {
+            if let (Some(id), Some(name)) = (obj["id"].as_str(), obj["name"].as_str()) {
+                let kind = resolved["kind"].as_str().unwrap_or("metric").to_string();
+                return (Some(id.to_string()), Some(name.to_string()), Some(kind));
+            }
+        }
+    }
+
+    // 2. Local token, substring, trigram, and business-slang scoring across metrics and concepts
+    let slang_hints: &[(&str, &[&str])] = &[
+        ("takings", &["sales", "revenue", "income"]),
+        ("turnover", &["sales", "revenue"]),
+        ("topline", &["sales", "revenue"]),
+        ("top line", &["sales", "revenue"]),
+        ("spend", &["cost", "expense", "opex"]),
+        ("outgoings", &["cost", "expense"]),
+        ("opex", &["cost", "expense"]),
+        ("profit", &["margin", "ebitda", "net income"]),
+        ("bottom line", &["margin", "profit", "net income"]),
+        ("client", &["customer", "account"]),
+        ("buyer", &["customer", "account"]),
+        ("sku", &["product", "item"]),
+    ];
+    let expanded_terms: Vec<&str> = slang_hints
+        .iter()
+        .find(|(k, _)| *k == q.as_str())
+        .map(|(_, hints)| hints.to_vec())
+        .unwrap_or_default();
+
+    let q_tokens = vector::tokenize(&q);
+    let score_text = |name: &str, synonyms: &[String], desc: &str, certified: bool| -> f64 {
+        let nl = name.to_lowercase();
+        let mut score = 0.0f64;
+        if nl == q {
+            score += 100.0;
+        } else if nl.contains(&q) || q.contains(&nl) {
+            score += 45.0;
+        }
+        for s in synonyms {
+            let sl = s.to_lowercase();
+            if sl == q {
+                score += 90.0;
+            } else if sl.contains(&q) || q.contains(&sl) {
+                score += 35.0;
+            }
+        }
+        let hay = format!("{} {} {}", name, synonyms.join(" "), desc);
+        let hay_tokens = vector::tokenize(&hay);
+        for qt in &q_tokens {
+            if hay_tokens.iter().any(|ht| ht == qt) {
+                score += 20.0;
+            } else if hay_tokens.iter().any(|ht| ht.starts_with(qt) || qt.starts_with(ht)) {
+                score += 10.0;
+            }
+        }
+        for hint in &expanded_terms {
+            if nl.contains(hint) || hay.to_lowercase().contains(hint) {
+                score += 30.0;
+            }
+        }
+        score += trigram_dice(&q, &nl) * 25.0;
+        if certified && score > 0.0 {
+            score += 3.0;
+        }
+        score
+    };
+
+    let mut best: Option<(f64, String, String, String)> = None;
+    for m in &ont.metrics {
+        let sc = score_text(&m.name, &m.synonyms, &m.description, m.state == "certified");
+        if best.as_ref().map(|b| sc > b.0).unwrap_or(true) {
+            best = Some((sc, m.id.clone(), m.name.clone(), "metric".to_string()));
+        }
+    }
+    for c in &ont.concepts {
+        let sc = score_text(&c.name, &c.synonyms, &c.description, c.state == "certified") * 0.95;
+        if best.as_ref().map(|b| sc > b.0).unwrap_or(true) {
+            best = Some((sc, c.id.clone(), c.name.clone(), "concept".to_string()));
+        }
+    }
+
+    if let Some((sc, id, name, kind)) = best {
+        if sc > 0.0 {
+            return (Some(id), Some(name), Some(kind));
+        }
+    }
+    if let Some(m) = ont
+        .metrics
+        .iter()
+        .find(|m| m.state == "certified")
+        .or_else(|| ont.metrics.first())
+    {
+        return (
+            Some(m.id.clone()),
+            Some(m.name.clone()),
+            Some("metric".to_string()),
+        );
+    }
+    (None, None, None)
+}
+
+fn trigram_dice(a: &str, b: &str) -> f64 {
+    let make = |s: &str| -> std::collections::HashSet<String> {
+        let chars: Vec<char> = s.chars().collect();
+        if chars.len() < 3 {
+            let mut set = std::collections::HashSet::new();
+            if !s.is_empty() {
+                set.insert(s.to_string());
+            }
+            return set;
+        }
+        chars.windows(3).map(|w| w.iter().collect()).collect()
+    };
+    let sa = make(a);
+    let sb = make(b);
+    if sa.is_empty() || sb.is_empty() {
+        return 0.0;
+    }
+    let inter = sa.intersection(&sb).count() as f64;
+    (2.0 * inter) / ((sa.len() + sb.len()) as f64)
+}
+
+fn extract_measure_value(row: &Value, measure: &str) -> Option<Value> {
+    let obj = row.as_object()?;
+    let bracketed = format!("[{measure}]");
+    if let Some(v) = obj.get(&bracketed).or_else(|| obj.get(measure)) {
+        return Some(v.clone());
+    }
+    for (k, v) in obj {
+        let stripped = k.trim_matches(|c| c == '[' || c == ']');
+        if stripped.eq_ignore_ascii_case(measure) {
+            return Some(v.clone());
+        }
+    }
+    obj.values().find(|v| v.is_number()).cloned()
+}
+
+fn format_live_figure(val: &Value, unit: Option<&str>) -> String {
+    let Some(num) = val.as_f64() else {
+        return match val {
+            Value::Null => "Blank".to_string(),
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+    };
+    if let Some(u) = unit {
+        let ul = u.to_lowercase();
+        if ul.contains("percent") || ul == "%" {
+            let pct = if num.abs() <= 1.0 { num * 100.0 } else { num };
+            return format!("{pct:.1}%");
+        }
+    }
+    let neg = num < 0.0;
+    let abs = num.abs();
+    let is_int_like = (abs - abs.round()).abs() < 1e-6;
+    let (int_part, frac_part) = if is_int_like {
+        (format!("{:.0}", abs.round()), String::new())
+    } else {
+        let s = format!("{abs:.2}");
+        let mut parts = s.splitn(2, '.');
+        (
+            parts.next().unwrap_or("0").to_string(),
+            format!(".{}", parts.next().unwrap_or("00")),
+        )
+    };
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3);
+    for (i, ch) in int_part.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    let grouped_fwd: String = grouped.chars().rev().collect();
+    if neg {
+        format!("-{grouped_fwd}{frac_part}")
+    } else {
+        format!("{grouped_fwd}{frac_part}")
+    }
+}
+
+fn infer_node_kind(ont: &VirtualOntology, id: &str) -> &'static str {
+    if ont.concepts.iter().any(|c| c.id == id) {
+        "concept"
+    } else if ont.metrics.iter().any(|m| m.id == id) {
+        "metric"
+    } else if ont.models.iter().any(|m| m.model_id == id) {
+        "model"
+    } else if ont.rules.iter().any(|r| r.id == id) {
+        "rule"
+    } else {
+        "concept"
+    }
+}
+
+fn default_inverse_predicate(pred: &str) -> String {
+    match pred.trim().to_lowercase().as_str() {
+        "places" => "is placed by".to_string(),
+        "contains" => "is contained in".to_string(),
+        "owns" => "is owned by".to_string(),
+        "belongs_to" | "belongs to" => "has".to_string(),
+        "filters" => "is filtered by".to_string(),
+        "extends" => "specialized_by".to_string(),
+        "specialized_by" => "extends".to_string(),
+        other => format!("inverse of {other}"),
+    }
 }
