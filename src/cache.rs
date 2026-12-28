@@ -379,8 +379,78 @@ impl LocalCache {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM ontology_fts WHERE scope_key = ?1", params![scope_key])?;
+        let ns_name_by_id: HashMap<&str, &str> = ont
+            .namespaces
+            .iter()
+            .map(|n| (n.id.as_str(), n.name.as_str()))
+            .collect();
+        let ns_tokens = |ns: Option<&str>| -> String {
+            let Some(id) = ns.map(str::trim).filter(|s| !s.is_empty()) else {
+                return String::new();
+            };
+            let mut parts: Vec<&str> = vec![id];
+            if let Some(short) = id.strip_prefix("ns.") {
+                if !short.is_empty() {
+                    parts.push(short);
+                }
+            }
+            if let Some(name) = ns_name_by_id.get(id) {
+                parts.push(name);
+            }
+            parts.join(" ")
+        };
+        for ns in &ont.namespaces {
+            let mids: Vec<&str> = ont
+                .models
+                .iter()
+                .filter(|m| m.namespace.as_deref() == Some(ns.id.as_str()))
+                .map(|m| m.model_id.as_str())
+                .collect();
+            let mut syns_parts: Vec<&str> = vec![ns.id.as_str()];
+            if let Some(short) = ns.id.strip_prefix("ns.") {
+                if !short.is_empty() {
+                    syns_parts.push(short);
+                }
+            }
+            if let Some(team) = ns.owner_team.as_deref().filter(|s| !s.is_empty()) {
+                syns_parts.push(team);
+            }
+            tx.execute(
+                "INSERT INTO ontology_fts VALUES (?1, 'namespace', ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    scope_key,
+                    ns.id,
+                    ns.name,
+                    ns.state,
+                    mids.join(","),
+                    syns_parts.join(" "),
+                    ns.description
+                ],
+            )?;
+        }
+        for sp in &ont.shared_properties {
+            let mut syns_parts: Vec<&str> = vec![sp.id.as_str(), sp.data_type.as_str()];
+            if let Some(unit) = sp.unit.as_deref().filter(|s| !s.is_empty()) {
+                syns_parts.push(unit);
+            }
+            for s in &sp.synonyms {
+                syns_parts.push(s.as_str());
+            }
+            tx.execute(
+                "INSERT INTO ontology_fts VALUES (?1, 'shared_property', ?2, ?3, ?4, '', ?5, ?6)",
+                params![
+                    scope_key,
+                    sp.id,
+                    sp.name,
+                    sp.state,
+                    syns_parts.join(" "),
+                    sp.description
+                ],
+            )?;
+        }
         for m in &ont.models {
-            let syns = format!("{} {}", m.workspace_name, m.domain);
+            let nst = ns_tokens(m.namespace.as_deref());
+            let syns = format!("{} {} {}", m.workspace_name, m.domain, nst);
             let desc = m.default_date_column.as_deref().unwrap_or("");
             tx.execute(
                 "INSERT INTO ontology_fts VALUES (?1, 'model', ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -389,6 +459,26 @@ impl LocalCache {
         }
         for c in &ont.concepts {
             let mids: Vec<&str> = c.bindings.iter().map(|b| b.model_id.as_str()).collect();
+            let mut syns_parts: Vec<String> = c.synonyms.clone();
+            let nst = ns_tokens(c.namespace.as_deref());
+            if !nst.is_empty() {
+                syns_parts.push(nst);
+            }
+            if let Some(ext) = c.extends.as_deref().filter(|s| !s.is_empty()) {
+                syns_parts.push(ext.to_string());
+            }
+            for sp_ref in &c.shared_property_refs {
+                syns_parts.push(sp_ref.clone());
+            }
+            for p in &c.properties {
+                syns_parts.push(p.name.clone());
+                for ps in &p.synonyms {
+                    syns_parts.push(ps.clone());
+                }
+                if let Some(sp_id) = &p.shared_property_id {
+                    syns_parts.push(sp_id.clone());
+                }
+            }
             tx.execute(
                 "INSERT INTO ontology_fts VALUES (?1, 'concept', ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
@@ -397,13 +487,18 @@ impl LocalCache {
                     c.name,
                     c.state,
                     mids.join(","),
-                    c.synonyms.join(" "),
+                    syns_parts.join(" "),
                     c.description
                 ],
             )?;
         }
         for m in &ont.metrics {
             let mids: Vec<&str> = m.bindings.iter().map(|b| b.model_id.as_str()).collect();
+            let mut syns_parts: Vec<String> = m.synonyms.clone();
+            let nst = ns_tokens(m.namespace.as_deref());
+            if !nst.is_empty() {
+                syns_parts.push(nst);
+            }
             tx.execute(
                 "INSERT INTO ontology_fts VALUES (?1, 'metric', ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
@@ -412,7 +507,7 @@ impl LocalCache {
                     m.name,
                     m.state,
                     mids.join(","),
-                    m.synonyms.join(" "),
+                    syns_parts.join(" "),
                     m.description
                 ],
             )?;
@@ -420,16 +515,21 @@ impl LocalCache {
         for l in &ont.links {
             let label = format!("{}.{} -> {}.{}", l.from.table, l.from.column, l.to.table, l.to.column);
             let mids = format!("{},{}", l.from.model_id, l.to.model_id);
-            let syns = format!("{} {}", l.concept_id, l.join_safety);
+            let nst = ns_tokens(l.namespace.as_deref());
+            let syns = format!("{} {} {}", l.concept_id, l.join_safety, nst);
             tx.execute(
                 "INSERT INTO ontology_fts VALUES (?1, 'link', ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![scope_key, l.id, label, l.state, mids, syns, l.cardinality],
+                params![scope_key, l.id, label, l.state, mids, syns.trim(), l.cardinality],
             )?;
         }
         for r in &ont.rules {
-            let mut syns_parts: Vec<&str> = Vec::with_capacity(r.tags.len() + r.targets.len() + 2);
+            let nst = ns_tokens(r.namespace.as_deref());
+            let mut syns_parts: Vec<&str> = Vec::with_capacity(r.tags.len() + r.targets.len() + 3);
             syns_parts.push(r.scope.as_str());
             syns_parts.push(r.severity.as_str());
+            if !nst.is_empty() {
+                syns_parts.push(nst.as_str());
+            }
             for tag in &r.tags {
                 syns_parts.push(tag.as_str());
             }

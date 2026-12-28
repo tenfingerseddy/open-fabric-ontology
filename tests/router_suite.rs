@@ -6443,7 +6443,7 @@ async fn regression_live_discover_and_explain_hardening() {
     assert_eq!(rule_def["additionalProperties"], false);
     assert_eq!(
         rule_def["properties"]["scope"]["enum"],
-        json!(["global", "model", "concept", "metric", "link"])
+        json!(["global", "namespace", "model", "concept", "metric", "link"])
     );
     assert_eq!(
         rule_def["properties"]["severity"]["enum"],
@@ -6592,6 +6592,7 @@ async fn regression_live_discover_and_explain_hardening() {
             id: "rule.fiscal_calendar".into(),
             name: "Fiscal Calendar".into(),
             statement: "Fiscal year runs July 1 to June 30; report FY alongside CY.".into(),
+            namespace: None,
             scope: "global".into(),
             targets: vec![],
             severity: "info".into(),
@@ -6604,6 +6605,7 @@ async fn regression_live_discover_and_explain_hardening() {
             id: "rule.revenue_intercompany".into(),
             name: "Exclude Intercompany Revenue".into(),
             statement: "Revenue always excludes intercompany transfers and unbilled accruals.".into(),
+            namespace: None,
             scope: "metric".into(),
             targets: vec!["metric.revenue".into()],
             severity: "must".into(),
@@ -6616,6 +6618,7 @@ async fn regression_live_discover_and_explain_hardening() {
             id: "rule.finance_model_note".into(),
             name: "Audited Ledger Basis".into(),
             statement: "FinanceSales figures reflect posted GL entries only.".into(),
+            namespace: None,
             scope: "model".into(),
             targets: vec!["sm-rules".into()],
             severity: "guidance".into(),
@@ -6628,6 +6631,7 @@ async fn regression_live_discover_and_explain_hardening() {
             id: "rule.region_rollup".into(),
             name: "Region Territory Mapping".into(),
             statement: "Store[Region] groups stores by active sales territory.".into(),
+            namespace: None,
             scope: "concept".into(),
             targets: vec!["Store[Region]".into()],
             severity: "guidance".into(),
@@ -6640,6 +6644,7 @@ async fn regression_live_discover_and_explain_hardening() {
             id: "rule.ephemeral_auto".into(),
             name: "Uncertified Auto Hint".into(),
             statement: "Temporary auto-generated note.".into(),
+            namespace: None,
             scope: "metric".into(),
             targets: vec!["metric.units".into()],
             severity: "info".into(),
@@ -6712,6 +6717,7 @@ async fn regression_live_discover_and_explain_hardening() {
         id: "rule.broken".into(),
         name: "".into(),
         statement: "".into(),
+        namespace: None,
         scope: "universe".into(),
         targets: vec!["metric.does_not_exist".into()],
         severity: "blocker".into(),
@@ -6724,6 +6730,7 @@ async fn regression_live_discover_and_explain_hardening() {
         id: "rule.empty_targets".into(),
         name: "Missing Target Warning".into(),
         statement: "Metric rule missing targets.".into(),
+        namespace: None,
         scope: "metric".into(),
         targets: vec![],
         severity: "info".into(),
@@ -6964,6 +6971,7 @@ async fn regression_live_discover_and_explain_hardening() {
         id: "rule.only_units".into(),
         name: "Units Only Rule".into(),
         statement: "Applies only to Units.".into(),
+        namespace: None,
         scope: "metric".into(),
         targets: vec!["metric.units".into()],
         severity: "info".into(),
@@ -7014,4 +7022,993 @@ async fn regression_live_discover_and_explain_hardening() {
         "ontology_lineage must omit rules completely when no rules match"
     );
     r_srv.abort();
+
+    // 47. Rich Entity Modeling (v1.6.0): Namespaces (`namespaces[]`), Entity Inheritance (`extends`
+    //     with cycle validation & effective inherited properties/rules), Shared Reusable Properties
+    //     (`sharedProperties[]`), Typed Properties (`properties[]`), and Keyless Entity Types (`keyless: true`)
+    use open_fabric_ontology::ontology::{
+        ConceptBinding, EntityProperty, MetricBinding, MetricSafety, OntologyConcept,
+        OntologyMetric, OntologyNamespace, PropertyBinding, SharedProperty,
+    };
+
+    // 47a. Schema & MCP tool schema checks (mcp_tools_bytes <= 3800)
+    let mcp_tools_v16 = open_fabric_ontology::mcp::tool_definitions();
+    let mcp_bytes_v16 = serde_json::to_string(&mcp_tools_v16).unwrap().len();
+    assert!(
+        mcp_bytes_v16 <= 3800,
+        "47a: mcp_tools_bytes must stay <= 3800 (got: {mcp_bytes_v16})"
+    );
+    let ont_search_kind_v16 = mcp_tools_v16
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "ontology_search")
+        .unwrap()["inputSchema"]["properties"]["kind"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(
+        ont_search_kind_v16.iter().any(|v| v == "namespace")
+            && ont_search_kind_v16.iter().any(|v| v == "shared_property"),
+        "47a: ontology_search kind enum must include namespace & shared_property (got: {ont_search_kind_v16:?})"
+    );
+    assert_eq!(
+        schema_doc["properties"]["namespaces"]["items"]["$ref"],
+        "#/$defs/namespace"
+    );
+    assert_eq!(
+        schema_doc["properties"]["sharedProperties"]["items"]["$ref"],
+        "#/$defs/sharedProperty"
+    );
+    assert!(schema_doc["$defs"]["namespace"].is_object());
+    assert!(schema_doc["$defs"]["sharedProperty"].is_object());
+    assert!(schema_doc["$defs"]["entityProperty"].is_object());
+    assert!(schema_doc["$defs"]["concept"]["properties"]["extends"].is_object());
+    assert!(schema_doc["$defs"]["concept"]["properties"]["keyless"].is_object());
+    assert!(schema_doc["$defs"]["concept"]["properties"]["properties"].is_object());
+    assert!(schema_doc["$defs"]["concept"]["properties"]["sharedPropertyRefs"].is_object());
+    assert!(schema_doc["$defs"]["model"]["properties"]["namespace"].is_object());
+    assert!(schema_doc["$defs"]["metric"]["properties"]["namespace"].is_object());
+    assert!(schema_doc["$defs"]["link"]["properties"]["namespace"].is_object());
+    assert!(schema_doc["$defs"]["rule"]["properties"]["namespace"].is_object());
+
+    // 47b. 100% backward compatibility with v1.0 & v1.5 snapshots (omits empty/false/None fields)
+    let legacy_v10_json = json!({
+        "schemaVersion": "1.0",
+        "version": "v1.0-legacy",
+        "generatedAt": "2026-01-01T00:00:00Z",
+        "models": [{
+            "modelId": "sm-leg",
+            "workspaceId": "ws-leg",
+            "workspaceName": "LegacyWS",
+            "name": "Legacy_SM",
+            "status": "certified",
+            "schemaHash": "abc123",
+            "refreshGen": "2026-01-01T00:00:00Z"
+        }],
+        "concepts": [{
+            "id": "concept.account",
+            "name": "Account",
+            "synonyms": ["Acct"],
+            "keyType": "String",
+            "bindings": [{ "modelId": "sm-leg", "table": "DimAccount", "keyColumn": "AccountId" }],
+            "state": "certified",
+            "provenance": { "source": "steward", "updatedAt": "2026-01-01T00:00:00Z" }
+        }],
+        "metrics": [],
+        "links": []
+    });
+    let legacy_ont: VirtualOntology = serde_json::from_value(legacy_v10_json).unwrap();
+    let legacy_rep = validate_ontology(&legacy_ont);
+    assert!(legacy_rep.ok, "47b: v1.0 snapshot validates cleanly: {:?}", legacy_rep.errors);
+    let legacy_reserialized = serde_json::to_value(&legacy_ont).unwrap();
+    assert!(legacy_reserialized.get("namespaces").is_none());
+    assert!(legacy_reserialized.get("sharedProperties").is_none());
+    assert!(legacy_reserialized["concepts"][0].get("extends").is_none());
+    assert!(legacy_reserialized["concepts"][0].get("keyless").is_none());
+    assert!(legacy_reserialized["concepts"][0].get("properties").is_none());
+    assert!(legacy_reserialized["concepts"][0].get("sharedPropertyRefs").is_none());
+    assert!(legacy_reserialized["concepts"][0].get("namespace").is_none());
+
+    // Spin up a focused 2-model mock Fabric server (Finance_Rich + Ops_Rich) for live namespace/inheritance/keyless testing
+    let rich_router = axum::Router::new()
+        .route(
+            "/v1/workspaces",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "value": [{ "id": "ws-rich", "displayName": "RichWS" }]
+                }))
+            }),
+        )
+        .route(
+            "/v1/workspaces/ws-rich/semanticModels",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "value": [
+                        { "id": "sm-fin", "displayName": "Finance_Rich" },
+                        { "id": "sm-ops", "displayName": "Ops_Rich" }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v1.0/myorg/groups/ws-rich/datasets/sm-fin/refreshes",
+            axum::routing::get(|| async {
+                axum::Json(json!({ "value": [{ "endTime": "2026-12-28T15:00:00Z" }] }))
+            }),
+        )
+        .route(
+            "/v1.0/myorg/groups/ws-rich/datasets/sm-ops/refreshes",
+            axum::routing::get(|| async {
+                axum::Json(json!({ "value": [{ "endTime": "2026-12-28T15:00:00Z" }] }))
+            }),
+        )
+        .route(
+            "/v1.0/myorg/groups/ws-rich/datasets/sm-fin/executeQueries",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                let q = body["queries"][0]["query"].as_str().unwrap_or("");
+                if q.contains("INFO.VIEW.TABLES()") {
+                    return axum::Json(json!({
+                        "results": [{
+                            "tables": [{
+                                "rows": [
+                                    {"[K]":"T","[A]":"FactFin","[B]":"","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                    {"[K]":"T","[A]":"DimCustomer","[B]":"","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                    {"[K]":"T","[A]":"AuditEvent","[B]":"","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                    {"[K]":"C","[A]":"FactFin","[B]":"CustomerId","[C]":"String","[D]":"","[E]":"1","[F]":"0","[G]":""},
+                                    {"[K]":"C","[A]":"DimCustomer","[B]":"CustomerId","[C]":"String","[D]":"","[E]":"0","[F]":"1","[G]":""},
+                                    {"[K]":"C","[A]":"DimCustomer","[B]":"CustomerName","[C]":"String","[D]":"Legal customer name","[E]":"0","[F]":"0","[G]":""},
+                                    {"[K]":"C","[A]":"DimCustomer","[B]":"Segment","[C]":"String","[D]":"Commercial segment","[E]":"0","[F]":"0","[G]":""},
+                                    {"[K]":"C","[A]":"DimCustomer","[B]":"CreditLimit","[C]":"Decimal","[D]":"Approved credit limit","[E]":"0","[F]":"0","[G]":""},
+                                    {"[K]":"C","[A]":"DimCustomer","[B]":"Region","[C]":"String","[D]":"","[E]":"0","[F]":"0","[G]":""},
+                                    {"[K]":"C","[A]":"DimCustomer","[B]":"InternalSecret","[C]":"String","[D]":"","[E]":"1","[F]":"0","[G]":""},
+                                    {"[K]":"C","[A]":"AuditEvent","[B]":"EventType","[C]":"String","[D]":"","[E]":"0","[F]":"0","[G]":""},
+                                    {"[K]":"M","[A]":"FactFin","[B]":"Revenue","[C]":"SUM(FactFin[NetAmt])","[D]":"$#,0","[E]":"Audited net revenue","[F]":"Finance","[G]":"0"},
+                                    {"[K]":"R","[A]":"FactFin","[B]":"CustomerId","[C]":"DimCustomer","[D]":"CustomerId","[E]":"1","[F]":"OneDirection","[G]":""}
+                                ]
+                            }]
+                        }]
+                    }));
+                }
+                if q.contains("UNION(") {
+                    return axum::Json(json!({
+                        "results": [{
+                            "tables": [{
+                                "rows": [
+                                    {"[P]":"C","[D]":"__TOTAL__","[M]":"__TOTAL__","[V]":1000.0},
+                                    {"[P]":"C","[D]":"'DimCustomer'[Segment]","[M]":"Enterprise","[V]":700.0},
+                                    {"[P]":"C","[D]":"'DimCustomer'[Segment]","[M]":"SMB","[V]":300.0}
+                                ]
+                            }]
+                        }]
+                    }));
+                }
+                if q.contains("DimCustomer") && q.contains("CreditLimit") {
+                    return axum::Json(json!({
+                        "results": [{
+                            "tables": [{
+                                "rows": [{"DimCustomer[CreditLimit]": 500000, "[Revenue]": 700.0}]
+                            }]
+                        }]
+                    }));
+                }
+                axum::Json(json!({
+                    "results": [{ "tables": [{ "rows": [{"[Revenue]": 1000.0}] }] }]
+                }))
+            }),
+        )
+        .route(
+            "/v1.0/myorg/groups/ws-rich/datasets/sm-ops/executeQueries",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                let q = body["queries"][0]["query"].as_str().unwrap_or("");
+                if q.contains("INFO.VIEW.TABLES()") {
+                    return axum::Json(json!({
+                        "results": [{
+                            "tables": [{
+                                "rows": [
+                                    {"[K]":"T","[A]":"FactOps","[B]":"","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                    {"[K]":"T","[A]":"DimCustomer","[B]":"","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                    {"[K]":"C","[A]":"FactOps","[B]":"CustomerId","[C]":"String","[D]":"","[E]":"1","[F]":"0","[G]":""},
+                                    {"[K]":"C","[A]":"DimCustomer","[B]":"CustomerId","[C]":"String","[D]":"","[E]":"0","[F]":"1","[G]":""},
+                                    {"[K]":"C","[A]":"DimCustomer","[B]":"CustomerName","[C]":"String","[D]":"","[E]":"0","[F]":"0","[G]":""},
+                                    {"[K]":"C","[A]":"DimCustomer","[B]":"Region","[C]":"String","[D]":"","[E]":"0","[F]":"0","[G]":""},
+                                    {"[K]":"C","[A]":"DimCustomer","[B]":"DepotCode","[C]":"String","[D]":"","[E]":"0","[F]":"0","[G]":""},
+                                    {"[K]":"M","[A]":"FactOps","[B]":"Revenue","[C]":"SUM(FactOps[BookedAmt])","[D]":"$#,0","[E]":"Operational booked revenue","[F]":"Ops","[G]":"0"},
+                                    {"[K]":"R","[A]":"FactOps","[B]":"CustomerId","[C]":"DimCustomer","[D]":"CustomerId","[E]":"1","[F]":"OneDirection","[G]":""}
+                                ]
+                            }]
+                        }]
+                    }));
+                }
+                axum::Json(json!({
+                    "results": [{ "tables": [{ "rows": [{"[Revenue]": 1250.0}] }] }]
+                }))
+            }),
+        );
+    let rich_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rich_addr = rich_listener.local_addr().unwrap();
+    let rich_srv = tokio::spawn(async move {
+        let _ = axum::serve(rich_listener, rich_router).await;
+    });
+    let rich_http = FabricClient::build_http_client().unwrap();
+    let rich_client = FabricClient::with_bases(
+        rich_http.clone(),
+        AuthProvider::with_static_token(rich_http, "tok-rich", "user-rich"),
+        &format!("http://{rich_addr}/v1"),
+        &format!("http://{rich_addr}/v1.0/myorg"),
+    );
+    let rich_tmp = tempfile::tempdir().unwrap();
+    let rich_cache = Arc::new(LocalCache::open(&rich_tmp.path().join("rich.db")).unwrap());
+    let rich_base_eng = RouterEngine::new(rich_client.clone(), rich_cache.clone(), Some("RichWS".into()));
+    let rich_models = rich_base_eng.ensure_catalog(true, None).await.unwrap();
+
+    // 47h (Part 1): Auto-draft populates typed `properties[]` on shared Customer concept (excluding hidden & key columns)
+    let (auto_rich, _) = draft_from_models(&rich_models, None);
+    let drafted_cust = auto_rich
+        .concepts
+        .iter()
+        .find(|c| c.id == "concept.customer")
+        .expect("47h: draft_from_models should discover shared Customer concept");
+    let drafted_prop_names: Vec<&str> = drafted_cust.properties.iter().map(|p| p.name.as_str()).collect();
+    assert!(
+        drafted_prop_names.contains(&"CustomerName")
+            && drafted_prop_names.contains(&"Region")
+            && drafted_prop_names.contains(&"Segment")
+            && drafted_prop_names.contains(&"CreditLimit")
+            && drafted_prop_names.contains(&"DepotCode")
+            && !drafted_prop_names.contains(&"CustomerId")
+            && !drafted_prop_names.contains(&"InternalSecret")
+            && drafted_cust.properties.len() <= 12,
+        "47h: auto-drafted concept properties must include visible non-key columns and exclude key/hidden (got: {drafted_prop_names:?})"
+    );
+    let region_prop = drafted_cust
+        .properties
+        .iter()
+        .find(|p| p.name == "Region")
+        .unwrap();
+    assert_eq!(
+        region_prop.bindings.len(),
+        2,
+        "47h: shared column 'Region' across 2 models merges into 2 property bindings"
+    );
+
+    // Build rich ontology with Namespaces, SharedProperties, 3-level Inheritance (Party -> Customer -> EnterpriseCustomer),
+    // Keyless entity (AuditEvent), and namespace + ancestor concept rules!
+    let rich_prov = Provenance {
+        source: "steward".into(),
+        updated_at: "2026-12-28T07:00:00Z".into(),
+        actor: Some("steward@contoso.com".into()),
+        decision_ref: Some("ADR-200".into()),
+    };
+    let auto_rich_prov = Provenance {
+        source: "router_auto".into(),
+        updated_at: "2026-12-28T07:00:00Z".into(),
+        actor: None,
+        decision_ref: None,
+    };
+    let mut rich_ont = auto_rich.clone();
+    rich_ont.version = "v1.6.0-rich-1".into();
+    rich_ont.namespaces = vec![
+        OntologyNamespace {
+            id: "ns.finance".into(),
+            name: "Finance".into(),
+            description: "Audited financial reporting namespace".into(),
+            owner_team: Some("Corporate Finance".into()),
+            state: "certified".into(),
+            locked: true,
+            provenance: rich_prov.clone(),
+        },
+        OntologyNamespace {
+            id: "ns.ops".into(),
+            name: "Operations".into(),
+            description: "Operational dispatch and bookings namespace".into(),
+            owner_team: Some("Field Ops".into()),
+            state: "certified".into(),
+            locked: false,
+            provenance: rich_prov.clone(),
+        },
+        OntologyNamespace {
+            id: "ns.temp_auto".into(),
+            name: "TempAuto".into(),
+            description: "Uncertified auto namespace".into(),
+            owner_team: None,
+            state: "auto".into(),
+            locked: false,
+            provenance: auto_rich_prov.clone(),
+        },
+    ];
+    rich_ont.shared_properties = vec![
+        SharedProperty {
+            id: "prop.currency_code".into(),
+            name: "CurrencyCode".into(),
+            data_type: "String".into(),
+            description: "ISO-4217 three-letter reporting currency code".into(),
+            synonyms: vec!["ISO Currency".into(), "FX Code".into()],
+            unit: Some("ISO-4217".into()),
+            state: "certified".into(),
+            locked: true,
+            provenance: rich_prov.clone(),
+        },
+        SharedProperty {
+            id: "prop.country_code".into(),
+            name: "CountryCode".into(),
+            data_type: "String".into(),
+            description: "ISO-3166 country code".into(),
+            synonyms: vec!["Country".into()],
+            unit: None,
+            state: "certified".into(),
+            locked: false,
+            provenance: rich_prov.clone(),
+        },
+        SharedProperty {
+            id: "prop.temp_auto".into(),
+            name: "TempProp".into(),
+            data_type: "String".into(),
+            description: "Uncertified auto shared prop".into(),
+            synonyms: vec![],
+            unit: None,
+            state: "auto".into(),
+            locked: false,
+            provenance: auto_rich_prov,
+        },
+    ];
+    for m in &mut rich_ont.models {
+        if m.model_id == "sm-fin" {
+            m.namespace = Some("ns.finance".into());
+            m.status = "certified".into();
+        } else if m.model_id == "sm-ops" {
+            m.namespace = Some("ns.ops".into());
+            m.status = "certified".into();
+        }
+    }
+    // Same-named certified metrics in DIFFERENT namespaces: finance.Revenue vs ops.Revenue
+    rich_ont.metrics = vec![
+        OntologyMetric {
+            id: "metric.finance_revenue".into(),
+            name: "Revenue".into(),
+            description: "Audited recognized revenue".into(),
+            synonyms: vec!["Net Sales".into()],
+            namespace: Some("ns.finance".into()),
+            unit: Some("USD".into()),
+            polarity: Some("higher_is_better".into()),
+            owner_model_id: Some("sm-fin".into()),
+            owner_team: Some("Corporate Finance".into()),
+            safety: MetricSafety {
+                additivity: "additive".into(),
+                blocked_ops: vec![],
+                detected_by: "steward".into(),
+            },
+            bindings: vec![MetricBinding {
+                model_id: "sm-fin".into(),
+                table: "FactFin".into(),
+                measure: "Revenue".into(),
+                role: "canonical".into(),
+                grain: None,
+                default_date_axis: None,
+                dax_hash: None,
+                model_hash: None,
+                evidence_tier: Some("L1".into()),
+                formula_summary: Some("Audited net revenue".into()),
+                verified_at: Some("2026-12-28T07:00:00Z".into()),
+            }],
+            state: "certified".into(),
+            locked: false,
+            provenance: rich_prov.clone(),
+        },
+        OntologyMetric {
+            id: "metric.ops_revenue".into(),
+            name: "Revenue".into(),
+            description: "Operational booked revenue before accounting adjustments".into(),
+            synonyms: vec!["Booked Sales".into()],
+            namespace: Some("ns.ops".into()),
+            unit: Some("USD".into()),
+            polarity: Some("higher_is_better".into()),
+            owner_model_id: Some("sm-ops".into()),
+            owner_team: Some("Field Ops".into()),
+            safety: MetricSafety {
+                additivity: "additive".into(),
+                blocked_ops: vec![],
+                detected_by: "steward".into(),
+            },
+            bindings: vec![MetricBinding {
+                model_id: "sm-ops".into(),
+                table: "FactOps".into(),
+                measure: "Revenue".into(),
+                role: "canonical".into(),
+                grain: None,
+                default_date_axis: None,
+                dax_hash: None,
+                model_hash: None,
+                evidence_tier: Some("L1".into()),
+                formula_summary: Some("Operational booked revenue".into()),
+                verified_at: Some("2026-12-28T07:00:00Z".into()),
+            }],
+            state: "certified".into(),
+            locked: false,
+            provenance: rich_prov.clone(),
+        },
+    ];
+    // 3-level entity inheritance: Party -> Customer -> EnterpriseCustomer + Keyless AuditEvent
+    rich_ont.concepts = vec![
+        OntologyConcept {
+            id: "concept.party".into(),
+            name: "Party".into(),
+            description: "Abstract base entity for all legal counterparties".into(),
+            synonyms: vec!["Counterparty".into()],
+            namespace: Some("ns.finance".into()),
+            extends: None,
+            keyless: false,
+            key_type: "String".into(),
+            properties: vec![
+                EntityProperty {
+                    name: "LegalName".into(),
+                    data_type: "String".into(),
+                    description: "Registered legal entity name".into(),
+                    synonyms: vec![],
+                    shared_property_id: None,
+                    bindings: vec![],
+                },
+                EntityProperty {
+                    name: "Tier".into(),
+                    data_type: "String".into(),
+                    description: "Default base party tier".into(),
+                    synonyms: vec![],
+                    shared_property_id: None,
+                    bindings: vec![],
+                },
+            ],
+            shared_property_refs: vec!["prop.currency_code".into()],
+            bindings: vec![],
+            state: "certified".into(),
+            locked: false,
+            provenance: rich_prov.clone(),
+        },
+        OntologyConcept {
+            id: "concept.customer".into(),
+            name: "Customer".into(),
+            description: "Commercial customer extending Party".into(),
+            synonyms: vec!["Client".into()],
+            namespace: Some("ns.finance".into()),
+            extends: Some("concept.party".into()),
+            keyless: false,
+            key_type: "String".into(),
+            properties: vec![
+                EntityProperty {
+                    name: "Tier".into(),
+                    data_type: "String".into(),
+                    description: "Commercial customer tier override".into(),
+                    synonyms: vec![],
+                    shared_property_id: None,
+                    bindings: vec![],
+                },
+                EntityProperty {
+                    name: "Segment".into(),
+                    data_type: "String".into(),
+                    description: "Customer commercial segment".into(),
+                    synonyms: vec!["Market Segment".into()],
+                    shared_property_id: None,
+                    bindings: vec![PropertyBinding {
+                        model_id: "sm-fin".into(),
+                        table: "DimCustomer".into(),
+                        column: "Segment".into(),
+                    }],
+                },
+            ],
+            shared_property_refs: vec!["prop.country_code".into()],
+            bindings: vec![ConceptBinding {
+                model_id: "sm-fin".into(),
+                table: "DimCustomer".into(),
+                key_column: "CustomerId".into(),
+                label_column: Some("CustomerName".into()),
+                parent_column: None,
+                source_binding: None,
+            }],
+            state: "certified".into(),
+            locked: false,
+            provenance: rich_prov.clone(),
+        },
+        OntologyConcept {
+            id: "concept.enterprise_customer".into(),
+            name: "EnterpriseCustomer".into(),
+            description: "Large enterprise account extending Customer".into(),
+            synonyms: vec!["Key Account".into()],
+            namespace: Some("ns.finance".into()),
+            extends: Some("concept.customer".into()),
+            keyless: false,
+            key_type: "String".into(),
+            properties: vec![EntityProperty {
+                name: "CreditLimit".into(),
+                data_type: "Decimal".into(),
+                description: "Approved enterprise credit ceiling".into(),
+                synonyms: vec!["Credit Cap".into()],
+                shared_property_id: None,
+                bindings: vec![PropertyBinding {
+                    model_id: "sm-fin".into(),
+                    table: "DimCustomer".into(),
+                    column: "CreditLimit".into(),
+                }],
+            }],
+            shared_property_refs: vec![],
+            bindings: vec![ConceptBinding {
+                model_id: "sm-fin".into(),
+                table: "DimCustomer".into(),
+                key_column: "CustomerId".into(),
+                label_column: Some("CustomerName".into()),
+                parent_column: None,
+                source_binding: None,
+            }],
+            state: "certified".into(),
+            locked: false,
+            provenance: rich_prov.clone(),
+        },
+        OntologyConcept {
+            id: "concept.audit_event".into(),
+            name: "AuditEvent".into(),
+            description: "Keyless immutable compliance event stream".into(),
+            synonyms: vec!["Compliance Event".into()],
+            namespace: Some("ns.finance".into()),
+            extends: None,
+            keyless: true,
+            key_type: String::new(),
+            properties: vec![EntityProperty {
+                name: "EventType".into(),
+                data_type: "String".into(),
+                description: "Audit event classification".into(),
+                synonyms: vec![],
+                shared_property_id: None,
+                bindings: vec![PropertyBinding {
+                    model_id: "sm-fin".into(),
+                    table: "AuditEvent".into(),
+                    column: "EventType".into(),
+                }],
+            }],
+            shared_property_refs: vec![],
+            bindings: vec![ConceptBinding {
+                model_id: "sm-fin".into(),
+                table: "AuditEvent".into(),
+                key_column: String::new(),
+                label_column: None,
+                parent_column: None,
+                source_binding: None,
+            }],
+            state: "certified".into(),
+            locked: false,
+            provenance: rich_prov.clone(),
+        },
+    ];
+    rich_ont.links.clear();
+    rich_ont.rules = vec![
+        OntologyRule {
+            id: "rule.ns_finance_ifrs".into(),
+            name: "Finance IFRS Basis".into(),
+            statement: "All Finance namespace metrics follow IFRS 15 revenue recognition.".into(),
+            namespace: Some("ns.finance".into()),
+            scope: "namespace".into(),
+            targets: vec!["ns.finance".into()],
+            severity: "must".into(),
+            tags: vec!["ifrs".into()],
+            state: "certified".into(),
+            locked: false,
+            provenance: rich_prov.clone(),
+        },
+        OntologyRule {
+            id: "rule.ns_ops_realtime".into(),
+            name: "Ops Dispatch Basis".into(),
+            statement: "Operations namespace figures reflect unadjusted operational bookings.".into(),
+            namespace: Some("ns.ops".into()),
+            scope: "namespace".into(),
+            targets: vec!["ns.ops".into()],
+            severity: "guidance".into(),
+            tags: vec!["ops".into()],
+            state: "certified".into(),
+            locked: false,
+            provenance: rich_prov.clone(),
+        },
+        OntologyRule {
+            id: "rule.party_kyc".into(),
+            name: "Party KYC Requirement".into(),
+            statement: "Every Party (and child subtype) must have verified KYC status.".into(),
+            namespace: Some("ns.finance".into()),
+            scope: "concept".into(),
+            targets: vec!["concept.party".into()],
+            severity: "must".into(),
+            tags: vec!["kyc".into()],
+            state: "certified".into(),
+            locked: false,
+            provenance: rich_prov.clone(),
+        },
+        OntologyRule {
+            id: "rule.customer_active".into(),
+            name: "Active Customer Filter".into(),
+            statement: "Exclude suspended customer accounts unless auditing churn.".into(),
+            namespace: Some("ns.finance".into()),
+            scope: "concept".into(),
+            targets: vec!["concept.customer".into()],
+            severity: "guidance".into(),
+            tags: vec!["customer".into()],
+            state: "certified".into(),
+            locked: false,
+            provenance: rich_prov.clone(),
+        },
+        OntologyRule {
+            id: "rule.audit_retention".into(),
+            name: "Audit Event Retention".into(),
+            statement: "AuditEvent rows are append-only and retained for 7 years.".into(),
+            namespace: Some("ns.finance".into()),
+            scope: "concept".into(),
+            targets: vec!["concept.audit_event".into()],
+            severity: "info".into(),
+            tags: vec!["audit".into()],
+            state: "certified".into(),
+            locked: false,
+            provenance: rich_prov.clone(),
+        },
+    ];
+
+    // 47e (Part 1): Clean rich ontology validates cleanly & exports to Ossie YAML
+    let rich_val = validate_ontology(&rich_ont);
+    assert!(
+        rich_val.ok && rich_val.namespaces == 3 && rich_val.shared_properties == 3,
+        "47e: rich ontology must validate cleanly (got: {rich_val:?})"
+    );
+    let rich_yaml = export_ossie_yaml(&rich_ont);
+    assert!(
+        rich_yaml.contains("namespaces:\n")
+            && rich_yaml.contains("shared_properties:\n")
+            && rich_yaml.contains("extends: \"concept.customer\"")
+            && rich_yaml.contains("keyless: true")
+            && rich_yaml.contains("CreditLimit"),
+        "47e: export_ossie_yaml must include namespaces, shared_properties, extends, keyless, and properties"
+    );
+
+    // 47c & 47d & 47f: Live engine tests with rich ontology
+    let rich_file = rich_tmp.path().join("rich.v1.json");
+    std::fs::write(&rich_file, serde_json::to_string_pretty(&rich_ont).unwrap()).unwrap();
+    let rich_eng = RouterEngine::new(rich_client, rich_cache, Some("RichWS".into()))
+        .with_ontology_path(Some(rich_file));
+    let _ = rich_eng.current_ontology(true).await.unwrap();
+
+    // 47c. Namespace-qualified resolution disambiguates finance.Revenue vs ops.Revenue cleanly!
+    let res_unqual = rich_eng.ontology_resolve("Revenue", Some("metric")).await.unwrap();
+    assert_eq!(
+        res_unqual["ambiguous"], true,
+        "47c: unqualified 'Revenue' across 2 certified namespaces must flag ambiguous=true (got: {res_unqual})"
+    );
+    let res_fin = rich_eng
+        .ontology_resolve("finance.Revenue", Some("metric"))
+        .await
+        .unwrap();
+    assert_eq!(res_fin["ambiguous"], false, "47c: finance.Revenue must be unambiguous");
+    assert_eq!(res_fin["resolved"]["id"], "metric.finance_revenue");
+    assert_eq!(res_fin["resolved"]["namespace"], "ns.finance");
+    assert!(
+        res_fin["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "rule.ns_finance_ifrs"),
+        "47c: finance.Revenue resolve must attach finance namespace rule"
+    );
+    let res_fin_colon = rich_eng
+        .ontology_resolve("finance:Net Sales", Some("metric"))
+        .await
+        .unwrap();
+    assert_eq!(res_fin_colon["ambiguous"], false);
+    assert_eq!(res_fin_colon["resolved"]["id"], "metric.finance_revenue");
+
+    let res_ops = rich_eng
+        .ontology_resolve("ops.Revenue", Some("metric"))
+        .await
+        .unwrap();
+    assert_eq!(res_ops["ambiguous"], false, "47c: ops.Revenue must be unambiguous");
+    assert_eq!(res_ops["resolved"]["id"], "metric.ops_revenue");
+    assert!(
+        res_ops["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "rule.ns_ops_realtime")
+            && !res_ops["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == "rule.ns_finance_ifrs"),
+        "47c: ops.Revenue resolve must attach ops namespace rule without leaking finance rule"
+    );
+
+    // Namespace-scoped rules surface automatically in live query & explain!
+    let q_fin = rich_eng
+        .query_batch(vec![SingleQuerySpec {
+            model: String::new(),
+            measures: vec!["finance.Revenue".into()],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(q_fin["ok"], true, "47c: model-less query on finance.Revenue succeeded: {q_fin}");
+    assert_eq!(q_fin["model"], "Finance_Rich");
+    assert!(
+        q_fin["applicable_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "rule.ns_finance_ifrs")
+            && !q_fin["applicable_rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == "rule.ns_ops_realtime"),
+        "47c: live finance.Revenue query must surface finance namespace rule only (got: {})",
+        q_fin["applicable_rules"]
+    );
+    let exp_fin = rich_eng
+        .explain("", "finance.Revenue", vec![], vec![], None, 5)
+        .await
+        .unwrap();
+    assert_eq!(exp_fin["model"], "Finance_Rich");
+    assert!(
+        exp_fin["applicable_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "rule.ns_finance_ifrs"),
+        "47c: live explain on finance.Revenue must surface finance namespace rule"
+    );
+
+    // 47d. Entity inheritance (Party -> Customer -> EnterpriseCustomer): effective inherited properties & rules!
+    let ent_resolve = rich_eng
+        .ontology_resolve("EnterpriseCustomer", Some("concept"))
+        .await
+        .unwrap();
+    assert_eq!(ent_resolve["resolved"]["id"], "concept.enterprise_customer");
+    assert_eq!(ent_resolve["resolved"]["extends"], "concept.customer");
+    assert_eq!(
+        ent_resolve["resolved"]["ancestors"],
+        json!(["concept.customer", "concept.party"])
+    );
+    let eff_props = ent_resolve["resolved"]["effectiveProperties"]
+        .as_array()
+        .unwrap();
+    let prop_names: Vec<&str> = eff_props.iter().filter_map(|p| p["name"].as_str()).collect();
+    assert!(
+        prop_names.contains(&"CurrencyCode")
+            && prop_names.contains(&"LegalName")
+            && prop_names.contains(&"Tier")
+            && prop_names.contains(&"CountryCode")
+            && prop_names.contains(&"Segment")
+            && prop_names.contains(&"CreditLimit"),
+        "47d: effectiveProperties must merge sharedProperties + ancestor + own properties (got: {prop_names:?})"
+    );
+    let tier_prop = eff_props.iter().find(|p| p["name"] == "Tier").unwrap();
+    assert_eq!(
+        tier_prop["description"], "Commercial customer tier override",
+        "47d: child property overrides parent property by name"
+    );
+    assert_eq!(tier_prop["inheritedFrom"], "concept.customer");
+    let ent_rules = ent_resolve["rules"].as_array().unwrap();
+    assert!(
+        ent_rules.iter().any(|r| r["id"] == "rule.party_kyc")
+            && ent_rules.iter().any(|r| r["id"] == "rule.customer_active")
+            && ent_rules.iter().any(|r| r["id"] == "rule.ns_finance_ifrs"),
+        "47d: EnterpriseCustomer resolve must inherit rules from Party, Customer, and Finance namespace (got: {ent_rules:?})"
+    );
+
+    let ent_lineage = rich_eng
+        .ontology_lineage("EnterpriseCustomer")
+        .await
+        .unwrap();
+    assert_eq!(ent_lineage["found"], true);
+    assert_eq!(
+        ent_lineage["ancestors"],
+        json!(["concept.customer", "concept.party"])
+    );
+    assert!(
+        ent_lineage["effectiveProperties"].as_array().unwrap().len() >= 6
+            && ent_lineage["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == "rule.party_kyc"),
+        "47d: ontology_lineage must surface ancestors, effectiveProperties, and inherited rules"
+    );
+
+    // Live query touching EnterpriseCustomer's bound property DimCustomer[CreditLimit] surfaces inherited Party & Customer rules!
+    let q_ent = rich_eng
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_Rich".into(),
+            measures: vec!["Revenue".into()],
+            group_by: vec!["DimCustomer[CreditLimit]".into()],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    let q_ent_rules = q_ent["applicable_rules"].as_array().unwrap();
+    assert!(
+        q_ent_rules.iter().any(|r| r["id"] == "rule.party_kyc")
+            && q_ent_rules.iter().any(|r| r["id"] == "rule.customer_active"),
+        "47d: live query touching EnterpriseCustomer property must surface inherited Party & Customer rules (got: {q_ent_rules:?})"
+    );
+
+    // FTS5 < 2 ms search across namespaces, sharedProperties, and concept properties
+    let ns_search = rich_eng
+        .ontology_search("Finance", Some("namespace"), 5)
+        .await
+        .unwrap();
+    assert!(ns_search["elapsed_ms"].as_f64().unwrap_or(99.0) < 2.0);
+    assert_eq!(ns_search["matches"][0]["kind"], "namespace");
+    assert_eq!(ns_search["matches"][0]["id"], "ns.finance");
+
+    let sp_search = rich_eng
+        .ontology_search("ISO-4217", Some("shared_property"), 5)
+        .await
+        .unwrap();
+    assert!(sp_search["elapsed_ms"].as_f64().unwrap_or(99.0) < 2.0);
+    assert_eq!(sp_search["matches"][0]["kind"], "shared_property");
+    assert_eq!(sp_search["matches"][0]["id"], "prop.currency_code");
+
+    let prop_search = rich_eng
+        .ontology_search("Credit Cap", Some("concept"), 5)
+        .await
+        .unwrap();
+    assert!(prop_search["elapsed_ms"].as_f64().unwrap_or(99.0) < 2.0);
+    assert_eq!(prop_search["matches"][0]["id"], "concept.enterprise_customer");
+
+    // 47f. Keyless entity resolves cleanly & deserializes when keyColumn/keyType omitted or null
+    let keyless_json = json!({
+        "id": "concept.click_event",
+        "name": "ClickEvent",
+        "synonyms": ["Click"],
+        "keyless": true,
+        "bindings": [{ "modelId": "sm-fin", "table": "AuditEvent", "keyColumn": null }],
+        "state": "certified",
+        "provenance": { "source": "steward", "updatedAt": "2026-12-28T07:00:00Z" }
+    });
+    let parsed_keyless: OntologyConcept = serde_json::from_value(keyless_json).unwrap();
+    assert!(parsed_keyless.keyless && parsed_keyless.bindings[0].key_column.is_empty());
+    let keyless_resolve = rich_eng
+        .ontology_resolve("AuditEvent", Some("concept"))
+        .await
+        .unwrap();
+    assert_eq!(keyless_resolve["resolved"]["keyless"], true);
+    assert!(
+        keyless_resolve["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "rule.audit_retention"),
+        "47f: keyless concept resolves with its concept rules"
+    );
+
+    // 47e (Part 2): Cycle detection (A -> B -> A) & structural errors in validate_ontology
+    let mut cycle_ont = rich_ont.clone();
+    cycle_ont
+        .concepts
+        .iter_mut()
+        .find(|c| c.id == "concept.party")
+        .unwrap()
+        .extends = Some("concept.enterprise_customer".into());
+    // Also add keyed concept missing keyColumn, dangling namespace, dangling sharedPropertyRef
+    cycle_ont.concepts.push(OntologyConcept {
+        id: "concept.bad_keyed".into(),
+        name: "BadKeyed".into(),
+        description: String::new(),
+        synonyms: vec![],
+        namespace: Some("ns.does_not_exist".into()),
+        extends: Some("concept.missing_parent".into()),
+        keyless: false,
+        key_type: "String".into(),
+        properties: vec![],
+        shared_property_refs: vec!["prop.does_not_exist".into()],
+        bindings: vec![ConceptBinding {
+            model_id: "sm-fin".into(),
+            table: "DimCustomer".into(),
+            key_column: String::new(),
+            label_column: None,
+            parent_column: None,
+            source_binding: None,
+        }],
+        state: "auto".into(),
+        locked: false,
+        provenance: rich_prov.clone(),
+    });
+    let cycle_rep = validate_ontology(&cycle_ont);
+    assert!(!cycle_rep.ok, "47e: cyclic / broken ontology must fail validation");
+    assert!(
+        cycle_rep.errors.iter().any(|e| e.contains("inheritance cycle")),
+        "47e: must report inheritance cycle (got: {:?})",
+        cycle_rep.errors
+    );
+    assert!(cycle_rep.errors.iter().any(|e| e.contains("unknown namespace")));
+    assert!(cycle_rep.errors.iter().any(|e| e.contains("unknown parent concept")));
+    assert!(cycle_rep.errors.iter().any(|e| e.contains("unknown sharedProperty")));
+    assert!(cycle_rep.errors.iter().any(|e| e.contains("requires non-empty keyColumn")));
+
+    // 47g. plan_ontology_change cascades blast_radius across inheritance & sharedProperties and protects locked items!
+    let mut parent_mod_ont = rich_ont.clone();
+    parent_mod_ont.version = "v1.6.0-rich-2".into();
+    parent_mod_ont
+        .concepts
+        .iter_mut()
+        .find(|c| c.id == "concept.party")
+        .unwrap()
+        .properties
+        .push(EntityProperty {
+            name: "TaxId".into(),
+            data_type: "String".into(),
+            description: "Tax identifier".into(),
+            synonyms: vec![],
+            shared_property_id: None,
+            bindings: vec![],
+        });
+    let parent_plan = plan_ontology_change(&rich_ont, &parent_mod_ont);
+    let aff_concepts: Vec<&str> = parent_plan["blast_radius"]["affected_concepts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        aff_concepts.contains(&"concept.party")
+            && aff_concepts.contains(&"concept.customer")
+            && aff_concepts.contains(&"concept.enterprise_customer"),
+        "47g: parent concept change must cascade blast_radius to child & grandchild concepts (got: {aff_concepts:?})"
+    );
+
+    let mut tamper_locked_rich = rich_ont.clone();
+    tamper_locked_rich.version = "v1.6.0-rich-3".into();
+    tamper_locked_rich
+        .namespaces
+        .iter_mut()
+        .find(|n| n.id == "ns.finance")
+        .unwrap()
+        .name = "FinanceRenamed".into();
+    tamper_locked_rich
+        .shared_properties
+        .retain(|p| p.id != "prop.currency_code");
+    let locked_rich_plan = plan_ontology_change(&rich_ont, &tamper_locked_rich);
+    assert_eq!(locked_rich_plan["safe_to_apply"], false);
+    assert_eq!(locked_rich_plan["risk_level"], "critical");
+    assert!(locked_rich_plan["risk_score"].as_u64().unwrap_or(0) >= 75);
+    assert_eq!(
+        locked_rich_plan["summary"]["locked_violation_count"], 2,
+        "47g: locked namespace edit + locked sharedProperty removal must trigger 2 locked_violations (got: {})",
+        locked_rich_plan["locked_violations"]
+    );
+    let sp_aff_concepts: Vec<&str> = locked_rich_plan["blast_radius"]["affected_concepts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        sp_aff_concepts.contains(&"concept.party")
+            && sp_aff_concepts.contains(&"concept.customer")
+            && sp_aff_concepts.contains(&"concept.enterprise_customer"),
+        "47g: removing sharedProperty must cascade blast_radius to referencing concepts and descendants (got: {sp_aff_concepts:?})"
+    );
+
+    // 47h (Part 2): draft_from_models preserves steward/certified/locked namespaces, sharedProperties, and custom concepts
+    let (redrafted_rich, _) = draft_from_models(&rich_models, Some(&rich_ont));
+    let kept_ns: Vec<&str> = redrafted_rich.namespaces.iter().map(|n| n.id.as_str()).collect();
+    let kept_sp: Vec<&str> = redrafted_rich.shared_properties.iter().map(|p| p.id.as_str()).collect();
+    let kept_concepts: Vec<&str> = redrafted_rich.concepts.iter().map(|c| c.id.as_str()).collect();
+    assert!(
+        kept_ns.contains(&"ns.finance")
+            && kept_ns.contains(&"ns.ops")
+            && !kept_ns.contains(&"ns.temp_auto"),
+        "47h: draft_from_models preserves certified/locked namespaces and drops uncertified auto (got: {kept_ns:?})"
+    );
+    assert!(
+        kept_sp.contains(&"prop.currency_code")
+            && kept_sp.contains(&"prop.country_code")
+            && !kept_sp.contains(&"prop.temp_auto"),
+        "47h: draft_from_models preserves certified/locked sharedProperties and drops uncertified auto (got: {kept_sp:?})"
+    );
+    assert!(
+        kept_concepts.contains(&"concept.party")
+            && kept_concepts.contains(&"concept.customer")
+            && kept_concepts.contains(&"concept.enterprise_customer")
+            && kept_concepts.contains(&"concept.audit_event"),
+        "47h: draft_from_models preserves certified base, inherited, and keyless concepts across re-drafts (got: {kept_concepts:?})"
+    );
+    rich_srv.abort();
 }

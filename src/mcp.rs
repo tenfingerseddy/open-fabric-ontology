@@ -109,7 +109,7 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["model", "concept", "metric", "link", "rule"] },
+                    "kind": { "type": "string", "enum": ["model", "concept", "metric", "link", "rule", "namespace", "shared_property"] },
                     "limit": { "type": "integer" }
                 }
             }
