@@ -81,6 +81,8 @@ export interface Item {
   desc: string; short: string; syn: string[]; who: string; keeper: string;
   sentence?: (string | Slot)[]; rules: Rule[]; ioTitle: string; io: [string, string][];
   parent?: string; from?: string[]; ruleParents?: string[]; locked?: boolean; note?: string;
+  /** Rules written for this item itself, not for its whole model or team. */
+  ownRules?: number;
   sample?: [string, string];
 }
 /** `filters`: a pick on one side narrows figures on the other. Otherwise the link only describes. */
@@ -113,7 +115,11 @@ export interface World {
 export type Figure = 'wait' | { big: string; sub: string; at: string } | { error: string };
 export type PairFigure = 'wait' | { left: string; leftSub: string; right: string; rightSub: string; lead: string; note: string; foot: string } | { error: string };
 export type Tab = 'map' | 'decide' | 'publish';
+/** The list on the left: what is typed, which kind is shown, and what a person opened or closed. */
+export type NavKind = 'all' | 'term' | 'metric' | 'shared';
+export interface Nav { q: string; kind: NavKind; open: Record<string, boolean> }
 export interface State {
+  nav: Nav;
   tab: Tab; sel: string; back: string[]; page: number; rev: boolean; path: [string, string] | null; preview: boolean; ai: boolean;
   drafts: Record<string, Record<string, Value>>; pub: Record<string, Record<string, Value>>;
   tick: Record<string, boolean>; team: string[]; teamDone: string[];

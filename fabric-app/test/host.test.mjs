@@ -118,7 +118,17 @@ const FIXTURE_ONTOLOGY = {
       state: "certified",
     },
   ],
-  rules: [],
+  rules: [
+    {
+      id: "rule.exclude_test_accounts",
+      name: "Exclude test accounts",
+      scope: "concept",
+      severity: "must",
+      statement: "Always exclude internal test accounts from Customer totals.",
+      targets: ["concept.customer"],
+      state: "certified",
+    },
+  ],
 };
 
 function startMockUdfServer() {
@@ -410,6 +420,34 @@ test("Fabric App host enforces 0-DAX open, RLS isolation, exact-draft 412/423, C
       body: JSON.stringify({ term: "hack" }),
     });
     assert.equal(csrfRes.status, 403);
+
+    // 8. Graph path resolves names/synonyms/metrics/inheritance, and export emits full W3C Turtle & OWL
+    const gpName = await (
+      await fetch(`${base}/v1/app/graph-path`, {
+        method: "POST",
+        headers: { Authorization: "Bearer owner", "Content-Type": "application/json" },
+        body: JSON.stringify({ from: "Customer", to: "Net Sales", max_hops: 6 }),
+      })
+    ).json();
+    assert.equal(gpName.found, true, "graph-path resolves concept name to metric name");
+    assert.ok(gpName.hops >= 1 && gpName.summary, "graph-path returns hops and plain summary");
+
+    const ttlRes = await fetch(`${base}/v1/app/export?format=turtle`, {
+      headers: { Authorization: "Bearer owner" },
+    });
+    assert.equal(ttlRes.status, 200);
+    const ttl = await ttlRes.text();
+    assert.ok(ttl.includes("a owl:Class"), "Turtle export includes classes");
+    assert.ok(ttl.includes("a owl:ObjectProperty"), "Turtle export includes semantic links");
+    assert.ok(ttl.includes("a ofo:Metric"), "Turtle export includes metrics");
+    assert.ok(ttl.includes("a ofo:BusinessRule"), "Turtle export includes business rules");
+
+    const owlRes = await fetch(`${base}/v1/app/export?format=owl`, {
+      headers: { Authorization: "Bearer owner" },
+    });
+    assert.equal(owlRes.status, 200);
+    const owl = await owlRes.text();
+    assert.ok(owl.includes("<rdf:RDF") && owl.includes("<owl:Class") && owl.includes("<ofo:Metric"), "OWL XML export valid");
   } finally {
     server.close();
     mockUdf.server.close();

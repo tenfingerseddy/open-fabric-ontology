@@ -58,6 +58,8 @@ export function liveWorld(snap: Snapshot): World {
     rules.filter((r) => r.targets?.includes(id) || r.scope === 'global' || (r.scope === 'namespace' && !!ns && (r.namespace === ns || r.targets?.includes(ns))) || (r.scope === 'model' && r.targets?.some((t) => itemModels.includes(t))))
       .map((r) => ({ when: RULE_WHEN[r.severity] ?? 'Usually', text: r.statement }));
 
+  const ownRules = (id: string) => rules.filter((r) => r.targets?.includes(id)).length;
+
   const parentOf = new Map(concepts.map((c) => [c.id, c.extends ?? '']));
   const isUnder = (id: string, top: string) => {
     for (let p: string | undefined = id, n = 0; p && n < 50; p = parentOf.get(p), n++) if (p === top) return true;
@@ -77,7 +79,7 @@ export function liveWorld(snap: Snapshot): World {
     items[c.id] = {
       id: c.id, name: c.name, type: 'term', area, status: STATUS[c.state ?? 'auto'], models: ms, desc: c.description || 'No meaning written yet. Add one below.', short: c.description || `From ${listOf(names) || 'this workspace'}.`,
       syn: c.synonyms ?? [], who: team && team !== area ? `${area}, looked after by ${team}` : area, keeper: team || area, parent: c.extends && parentOf.has(c.extends) ? c.extends : undefined, locked: !!c.locked,
-      rules: rulesFor(c.id, c.namespace, ms), ioTitle: 'Where it lives', io: (c.bindings ?? []).map((b) => [modelName[b.modelId] ?? 'Model', `Table ${b.table}`] as [string, string]), sentence,
+      rules: rulesFor(c.id, c.namespace, ms), ownRules: ownRules(c.id), ioTitle: 'Where it lives', io: (c.bindings ?? []).map((b) => [modelName[b.modelId] ?? 'Model', `Table ${b.table}`] as [string, string]), sentence,
     };
   }
   for (const m of metrics) {
@@ -92,7 +94,7 @@ export function liveWorld(snap: Snapshot): World {
     items[m.id] = {
       id: m.id, name: m.name, type: 'metric', area, status: STATUS[m.state ?? 'auto'], models: ms, desc: m.description || 'No meaning written yet. Add one below.', short: m.description || `From ${modelName[ms[0]] ?? 'this workspace'}.`,
       syn: m.synonyms ?? [], who: m.ownerTeam && m.ownerTeam !== area ? `${area}, looked after by ${m.ownerTeam}` : area, keeper: m.ownerTeam || area, locked: !!m.locked,
-      rules: rulesFor(m.id, m.namespace, ms), ioTitle: 'How it is counted', io, sentence: ['means', { key: 'desc', label: 'Meaning', value: m.description ?? '', input: 'text' }, 'Status:', stateSlot(m.state), ...ownerSlot(m.namespace)],
+      rules: rulesFor(m.id, m.namespace, ms), ownRules: ownRules(m.id), ioTitle: 'How it is counted', io, sentence: ['means', { key: 'desc', label: 'Meaning', value: m.description ?? '', input: 'text' }, 'Status:', stateSlot(m.state), ...ownerSlot(m.namespace)],
     };
   }
   const place = (id: string, type: 'model' | 'area', name: string, area: string, desc: string): Item => ({ id, type, name, area, status: 'ok', models: [], desc, short: '', syn: [], who: '', keeper: area, rules: [], ioTitle: '', io: [] });

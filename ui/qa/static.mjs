@@ -5,7 +5,7 @@ import { gzipSync } from 'node:zlib';
 import { DIST, tally } from './lib.mjs';
 const { ok, done } = tally('static');
 const root = fileURLToPath(new URL('..', import.meta.url)), dist = readFileSync(DIST, 'utf8'), gz = gzipSync(dist).length;
-ok(gz < 400 * 1024, 'size', gz);
+ok(gz <= 125 * 1024, 'size', gz);
 ok(!/<script[^>]+src=|<link[^>]+href=|@import|url\(\s*["']?https?:/i.test(dist), 'one self-contained file');
 ok(!/\beval\(|new Function\(|WebAssembly/.test(dist), 'no eval or wasm');
 const src = readdirSync(root + 'src', { recursive: true }).filter((f) => /\.(tsx?|css)$/.test(f));

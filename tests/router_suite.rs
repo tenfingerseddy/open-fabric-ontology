@@ -10963,3 +10963,166 @@ async fn check_52_fabric_local_ai_grounding_pii_and_say_it_see_it() {
     handle_off.abort();
     udf_handle.abort();
 }
+
+#[test]
+fn check_53_enterprise_prefixed_star_schema_and_conformed_cross_model_links() {
+    use open_fabric_ontology::fabric::{ColumnMeta, ModelSchema, RelationshipMeta, TableMeta};
+    use open_fabric_ontology::ontology::OntologyGraph;
+
+    let tbl = |name: &str| TableMeta {
+        name: name.into(),
+        description: String::new(),
+        is_hidden: false,
+    };
+    let col = |table: &str, name: &str, data_type: &str, is_hidden: bool| ColumnMeta {
+        table: table.into(),
+        name: name.into(),
+        data_type: data_type.into(),
+        is_hidden,
+        is_key: false,
+        description: String::new(),
+    };
+    let rel = |ft: &str, fc: &str, tt: &str, tc: &str| RelationshipMeta {
+        from_table: ft.into(),
+        from_column: fc.into(),
+        to_table: tt.into(),
+        to_column: tc.into(),
+        is_active: true,
+        cross_filtering: "OneDirection".into(),
+    };
+
+    // Model A: Contoso-style Date (DateTime) + Sales
+    let model_a = ModelSchema {
+        workspace_id: "ws-ent".into(),
+        workspace_name: "Enterprise Showcase".into(),
+        model_id: "m-sales".into(),
+        model_name: "Retail Sales".into(),
+        refresh_gen: "2026-12-29T00:00:00Z".into(),
+        tables: vec![tbl("Sales"), tbl("Date"), tbl("Account")],
+        columns: vec![
+            col("Sales", "OrderDate", "DateTime", true),
+            col("Sales", "AccountKey", "Int64", true),
+            col("Date", "Date", "DateTime", false),
+            col("Date", "Year", "Int64", false),
+            col("Account", "AccountKey", "Int64", false),
+            col("Account", "AccountName", "String", false),
+        ],
+        measures: vec![],
+        relationships: vec![
+            rel("Sales", "OrderDate", "Date", "Date"),
+            rel("Sales", "AccountKey", "Account", "AccountKey"),
+        ],
+    };
+
+    // Model B: Warehouse-prefixed tables (ai_demo_dim_account, ai_demo_dim_date, ai_demo_fact_call)
+    let model_b = ModelSchema {
+        workspace_id: "ws-ent".into(),
+        workspace_name: "Enterprise Showcase".into(),
+        model_id: "m-conv".into(),
+        model_name: "Conversation Intel".into(),
+        refresh_gen: "2026-12-29T00:00:00Z".into(),
+        tables: vec![
+            tbl("ai_demo_dim_account"),
+            tbl("ai_demo_dim_date"),
+            tbl("ai_demo_fact_call"),
+        ],
+        columns: vec![
+            col("ai_demo_dim_account", "AccountKey", "Int64", false),
+            col("ai_demo_dim_account", "AccountName", "String", false),
+            col("ai_demo_dim_date", "DateKey", "Int64", false),
+            col("ai_demo_dim_date", "CalendarYear", "Int64", false),
+            col("ai_demo_fact_call", "AccountKey", "Int64", true),
+            col("ai_demo_fact_call", "DateKey", "Int64", true),
+        ],
+        measures: vec![],
+        relationships: vec![
+            rel("ai_demo_fact_call", "AccountKey", "ai_demo_dim_account", "AccountKey"),
+            rel("ai_demo_fact_call", "DateKey", "ai_demo_dim_date", "DateKey"),
+        ],
+    };
+
+    // Model C: Plural Dates table with DateKey (Int64) + Expense table
+    let model_c = ModelSchema {
+        workspace_id: "ws-ent".into(),
+        workspace_name: "Enterprise Showcase".into(),
+        model_id: "m-exp".into(),
+        model_name: "Expenses".into(),
+        refresh_gen: "2026-12-29T00:00:00Z".into(),
+        tables: vec![tbl("Dates"), tbl("gold_fact_expense")],
+        columns: vec![
+            col("Dates", "DateKey", "Int64", false),
+            col("Dates", "FiscalYear", "Int64", false),
+            col("gold_fact_expense", "DateKey", "Int64", true),
+        ],
+        measures: vec![],
+        relationships: vec![rel("gold_fact_expense", "DateKey", "Dates", "DateKey")],
+    };
+
+    let (ont, _gaps) = draft_from_models(&[model_a, model_b, model_c], None);
+    let val = validate_ontology(&ont);
+    assert!(val.ok, "53a: conformed multi-model draft must validate cleanly: {:?}", val.errors);
+
+    // 53a: Prefixed warehouse tables cleaned to readable business entities and conformed across models
+    let cnames: Vec<&str> = ont.concepts.iter().map(|c| c.name.as_str()).collect();
+    for expected in ["Account", "Date", "Sales", "Call", "Expense"] {
+        assert!(cnames.contains(&expected), "53a: expected clean concept '{expected}' in {:?}", cnames);
+    }
+    assert!(
+        !cnames.iter().any(|n| n.to_lowercase().contains("ai demo") || n.to_lowercase().contains("gold fact") || n.eq_ignore_ascii_case("dates")),
+        "53a: raw warehouse prefixes and plural Dates must be normalized: {:?}",
+        cnames
+    );
+
+    let date_c = ont.concepts.iter().find(|c| c.name == "Date").unwrap();
+    assert_eq!(
+        date_c.bindings.len(),
+        3,
+        "53b: Date must conform across all 3 models (Date, ai_demo_dim_date, Dates): {:?}",
+        date_c.bindings
+    );
+    assert!(
+        date_c.synonyms.iter().any(|s| s == "ai_demo_dim_date") && date_c.synonyms.iter().any(|s| s == "Dates"),
+        "53b: raw table names must be preserved as synonyms: {:?}",
+        date_c.synonyms
+    );
+
+    // 53c: Type-safe conformed cross-model links drafted automatically
+    let date_cross_links: Vec<_> = ont
+        .links
+        .iter()
+        .filter(|l| l.concept_id == date_c.id && l.scope.as_deref() == Some("cross_model"))
+        .collect();
+    assert_eq!(
+        date_cross_links.len(),
+        2,
+        "53c: expected 2 cross-model conformed Date links: {:?}",
+        date_cross_links
+    );
+    let dt_link = date_cross_links
+        .iter()
+        .find(|l| l.from.model_id == "m-sales" || l.to.model_id == "m-sales")
+        .expect("53c: expected DateTime cross-model link to m-sales");
+    assert_eq!(
+        dt_link.join_safety, "steward_only",
+        "53c: DateTime vs Int64 conformed Date link MUST be steward_only (never unsafe TREATAS): {:?}",
+        dt_link
+    );
+    let int_link = date_cross_links
+        .iter()
+        .find(|l| l.from.model_id != "m-sales" && l.to.model_id != "m-sales")
+        .expect("53c: expected Int64 DateKey cross-model link between m-conv and m-exp");
+    assert_eq!(
+        int_link.join_safety, "safe_treatas",
+        "53c: matching Int64 DateKey cross-model link should be safe_treatas: {:?}",
+        int_link
+    );
+
+    // 53d: Cross-model 2-hop graph path connects Sales -> Date <- Call immediately!
+    let graph = OntologyGraph::build(&ont);
+    let path = graph.shortest_path(&ont, "Sales", "Call", 4);
+    assert_eq!(
+        path["reachable"], true,
+        "53d: Sales -> Date/Account <- Call must be reachable across models via conformed entities: {path}"
+    );
+    assert_eq!(path["hops"], 2, "53d: expected 2-hop cross-model path: {path}");
+}

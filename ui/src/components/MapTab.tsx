@@ -1,36 +1,8 @@
 import { useApp, useBrief } from '../app-context';
 import { DetailPanel } from './DetailPanel';
 import { EgoMap } from './EgoMap';
+import { NavTree } from './NavTree';
 import { Icon, Queued, Suggested } from './bits';
-
-function Rail() {
-  const { w, e, s, go } = useApp(), r = e.ripple(), things = e.things(), label = { ok: 'Certified', rev: 'Needs review', old: 'Needs review', auto: 'Not certified yet' };
-  return (
-    <div className="rail" id="rail">
-      {w.areas.filter((a) => things.some((i) => i.area === a)).map((a) => {
-        const mine = things.filter((i) => i.area === a), kids = (id: string) => mine.filter((i) => i.parent === id), here = new Set(mine.map((i) => i.id));
-        const ordered = w.live ? mine.filter((i) => !i.parent || !here.has(i.parent)).flatMap(function deep(i): typeof mine { return [i, ...kids(i.id).flatMap(deep)]; }) : mine;
-        return (
-          <div key={a}>
-            <h2><button data-v={'a_' + a} onClick={() => go('a_' + a)}>{a}</button></h2>
-            <ul>
-              {ordered.map((i) => {
-                const st = e.status(i.id);
-                return (
-                  <li key={i.id} className={i.parent && here.has(i.parent) ? 'kid' : ''}>
-                    <button data-act="go" data-v={i.id} aria-current={s.sel === i.id} className={r?.hit.has(i.id) && i.id !== s.sel ? 'amb' : ''} onClick={() => go(i.id)}>
-                      <span>{e.name(i.id)}</span><Icon name={st === 'old' ? 'rev' : st} cls={st === 'old' ? 'rev' : st} label={label[st]} />
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          </div>
-        );
-      })}
-    </div>
-  );
-}
 
 function Bar() {
   const { w, e, s, act, go } = useApp(), last = s.back.at(-1), start = w.startPath;
@@ -87,7 +59,7 @@ export function MapTab() {
   if (!e.item(s.sel)) return <section className="view page" id="v-map-empty"><div className="card empty"><h2>No terms or metrics yet</h2><p className="muted">This workspace has nothing published. Connect a semantic model, then open this page again.</p></div></section>;
   return (
     <section className="view" id="v-map" aria-label="Map">
-      <Rail />
+      <NavTree />
       <div className="mid"><Bar /><EgoMap /><Ribbon /></div>
       <DetailPanel key={s.sel} />
     </section>

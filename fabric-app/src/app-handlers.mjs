@@ -17,6 +17,8 @@ import {
   assertMetadataOnly,
   auditGroundedAiText,
   detectAppConflicts,
+  exportRdfOwl,
+  exportRdfTurtle,
   filterOntologyForViewer,
   parsePlainEnglishDraft,
   planOntologyChange,
@@ -326,17 +328,19 @@ export function createFabricAppHandlers(deps) {
     if (m === "GET" && p === "/v1/app/export") {
       const st = await loadState(viewer);
       const visibleOnt = filterOntologyForViewer(st.ontology, st.allowedModelIds);
-      const lines = [
-        "@prefix owl: <http://www.w3.org/2002/07/owl#> .",
-        "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .",
-        "@prefix ofo: <https://open-fabric-ontology.org/ns#> .",
-        "",
-        `ofo:ontology a owl:Ontology ; rdfs:label "${String(visibleOnt.version || "v1").replace(/"/g, '\\"')}" .`,
-      ];
-      for (const c of visibleOnt.concepts || []) {
-        lines.push(`ofo:${c.id.replace(/[^A-Za-z0-9_]/g, "_")} a owl:Class ; rdfs:label "${String(c.name || "").replace(/"/g, '\\"')}" .`);
+      const fmt = String(query?.format || "turtle").toLowerCase();
+      if (fmt === "owl" || fmt === "rdfxml" || fmt === "xml") {
+        return {
+          status: 200,
+          headers: { "Content-Type": "application/rdf+xml; charset=utf-8" },
+          body: exportRdfOwl(visibleOnt),
+        };
       }
-      return { status: 200, headers: { "Content-Type": "text/turtle; charset=utf-8" }, body: `${lines.join("\n")}\n` };
+      return {
+        status: 200,
+        headers: { "Content-Type": "text/turtle; charset=utf-8" },
+        body: exportRdfTurtle(visibleOnt),
+      };
     }
 
     // Phase 2 Fabric Local AI endpoints

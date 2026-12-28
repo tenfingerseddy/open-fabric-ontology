@@ -233,7 +233,7 @@ export function setValue(s: State, e: Engine, id: string, key: string, v: Value)
 
 export function startState(w: World, live = w.live): State {
   return {
-    tab: 'map', sel: w.startAt, back: [], page: 0, rev: false, path: null, preview: false, ai: w.aiReady, drafts: {}, pub: {}, tick: {},
+    nav: { q: '', kind: 'all', open: {} }, tab: 'map', sel: w.startAt, back: [], page: 0, rev: false, path: null, preview: false, ai: w.aiReady, drafts: {}, pub: {}, tick: {},
     team: live ? [] : TEAM.map((t) => t.id), teamDone: [], dec: {}, undo: null, names: {}, live: {}, fig: null, cite: null, said: null, cmp: w.compares[0]?.key ?? '', review: null,
     reqs: structuredClone(w.requests), versions: structuredClone(w.versions), tech: false, restore: null, ckName: live ? '' : 'q4-board-pack', ckNote: '',
   };

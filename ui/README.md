@@ -21,5 +21,5 @@ npm test        # clicks through every screen at 1200x720, 1280x800 and 1440x900
 | `src/engine.ts` | Names, drafts, Ripple, what is waiting |
 | `src/local.ts` | Fixed rules that run in the page: related meanings, reading a described change, personal details |
 | `src/demoData.ts` | The sample workspace |
-| `src/components/` | Top bar, Map, details, To decide, Publish |
+| `src/components/` | Top bar, navigation tree, Map, details, To decide, Publish |
 | `qa/` | Browser checks |

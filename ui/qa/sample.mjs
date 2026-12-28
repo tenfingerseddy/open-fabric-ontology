@@ -15,8 +15,8 @@ const b=await chromium.launch({executablePath:CHROME});
   const r=await p.evaluate(()=>{const out={clip:[],svg:[],ov:[]},W=innerWidth,d=document.documentElement;
    out.hx=d.scrollWidth-W;out.vy=d.scrollHeight-innerHeight;
    const vis=e=>{const r=e.getBoundingClientRect();return r.width&&r.height&&getComputedStyle(e).visibility!=='hidden'};
-   for(const e of document.querySelectorAll('button,select,input,.bdg,h1,h2,h3,.view,.panel .scr,.rail,.bar,.card')){if(!vis(e))continue;const r=e.getBoundingClientRect();
-    if(r.right>W+.5||r.left<-.5||(e.matches('button,.bdg,h2,.panel .scr,.rail,.bar,.card')&&e.scrollWidth>e.clientWidth+1&&getComputedStyle(e).display!=='inline'))out.clip.push(e.tagName+'.'+e.className+':'+e.innerText.slice(0,40))}
+   for(const e of document.querySelectorAll('button,select,input,.bdg,h1,h2,h3,.view,.panel .scr,.rail,.tree,.bar,.card')){if(!vis(e))continue;const r=e.getBoundingClientRect();
+    if(r.right>W+.5||r.left<-.5||(e.matches('button,.bdg,h2,.panel .scr,.rail,.tree,.bar,.card')&&e.scrollWidth>e.clientWidth+1&&getComputedStyle(e).display!=='inline'))out.clip.push(e.tagName+'.'+e.className+':'+e.innerText.slice(0,40))}
    const cv=document.querySelector('#canvas');if(cv&&vis(cv)){const C=cv.getBoundingClientRect(),bx=[...document.querySelectorAll('#boxes>g')].map(g=>({n:g.getAttribute('aria-label'),r:g.querySelector('rect').getBoundingClientRect(),g}));
     const lg=document.querySelector('#legend').getBoundingClientRect();
     for(const a of bx){if(a.r.left<C.left||a.r.right>C.right||a.r.top<C.top||a.r.bottom>C.bottom)out.svg.push('outside '+a.n);
@@ -35,7 +35,7 @@ const b=await chromium.launch({executablePath:CHROME});
  if(part==='map'){
  await chk('map');await shot('1-map');
  ok((await T('#tabs')).replace(/\s+/g,' ').includes('To decide (3)')&&(await T('#tabs')).includes('Publish (2)'),tag+' badges');
- const ids=await p.$$eval('#rail [data-act=go]',e=>e.map(x=>x.dataset.v));
+ const ids=await p.$$eval('#rail [data-act=go]',e=>[...new Set(e.map(x=>x.dataset.v))]);ok(ids.length===19,tag+' every item in the tree',ids.length);
  for(const i of [...ids,'m_fin','m_sal','m_ops'].filter((_,n)=>!half||n%2===half-1)){await open(i);await chk('item '+i);
    if(await p.locator('#boxes .more').count()){await p.click('#boxes .more');await chk('expanded '+i)}
    const pv=p.locator('#bar button:has-text("Preview")');if(await pv.count()){await pv.click();await chk('preview '+i);await drawn(i);if(i==='net'&&w!==1440)await shot('x-preview-net');await pv.click()}

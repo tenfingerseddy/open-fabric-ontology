@@ -806,7 +806,9 @@ pub fn draft_from_models(
                         inverse_predicate: prev_l.and_then(|p| p.inverse_predicate.clone()),
                         from_concept_id: prev_l.and_then(|p| p.from_concept_id.clone()),
                         to_concept_id: prev_l.and_then(|p| p.to_concept_id.clone()),
-                        scope: prev_l.and_then(|p| p.scope.clone()),
+                        scope: prev_l
+                            .and_then(|p| p.scope.clone())
+                            .or_else(|| Some("cross_model".into())),
                         join_table_free: prev_l.map(|p| p.join_table_free).unwrap_or(false),
                         description: prev_l.map(|p| p.description.clone()).unwrap_or_default(),
                         from: ColumnRef {
@@ -842,11 +844,19 @@ pub fn draft_from_models(
         if !bindings.is_empty() {
             let prev_c = existing_concepts.get(cid.as_str()).copied();
             let properties = draft_concept_properties(live_models, &bindings);
+            let mut synonyms = vec![key_col.clone()];
+            for b in &bindings {
+                if !b.table.eq_ignore_ascii_case(cname)
+                    && !synonyms.iter().any(|s| s.eq_ignore_ascii_case(&b.table))
+                {
+                    synonyms.push(b.table.clone());
+                }
+            }
             concepts_out.push(OntologyConcept {
                 id: cid,
                 name: cname.to_string(),
                 description: format!("Shared {} concept linked across {} Semantic Models.", cname, bindings.len()),
-                synonyms: vec![key_col.clone()],
+                synonyms,
                 namespace: prev_c.and_then(|p| p.namespace.clone()),
                 extends: prev_c.and_then(|p| p.extends.clone()),
                 keyless: prev_c.map(|p| p.keyless).unwrap_or(false),
@@ -890,31 +900,65 @@ pub fn draft_from_models(
     }
     let clean_table_concept_name = |raw: &str| -> String {
         let trimmed = raw.trim();
-        let stripped = trimmed
-            .strip_prefix("Dim_")
-            .or_else(|| trimmed.strip_prefix("dim_"))
-            .or_else(|| trimmed.strip_prefix("Dim "))
-            .or_else(|| trimmed.strip_prefix("Fact_"))
-            .or_else(|| trimmed.strip_prefix("fact_"))
-            .or_else(|| trimmed.strip_prefix("Fact "))
-            .or_else(|| trimmed.strip_prefix("vw_"))
-            .or_else(|| trimmed.strip_prefix("VW_"))
-            .or_else(|| trimmed.strip_prefix("tbl_"))
-            .or_else(|| trimmed.strip_prefix("TBL_"))
-            .or_else(|| {
-                trimmed
-                    .strip_prefix("Dim")
-                    .filter(|rest| rest.chars().next().map(|c| c.is_uppercase()).unwrap_or(false))
-            })
-            .or_else(|| {
-                trimmed
-                    .strip_prefix("Fact")
-                    .filter(|rest| rest.chars().next().map(|c| c.is_uppercase()).unwrap_or(false))
-            })
-            .unwrap_or(trimmed)
-            .trim();
+        let lower = trimmed.to_lowercase();
+        let after_marker = ["_dim_", "_fact_", "_bridge_", "_lkp_", "_vw_", "_tbl_"]
+            .iter()
+            .filter_map(|m| lower.rfind(m).map(|pos| &trimmed[pos + m.len()..]))
+            .filter(|rest| !rest.trim().is_empty())
+            .min_by_key(|rest| rest.len());
+        let stripped = if let Some(rest) = after_marker {
+            rest
+        } else {
+            trimmed
+                .strip_prefix("Dim_")
+                .or_else(|| trimmed.strip_prefix("dim_"))
+                .or_else(|| trimmed.strip_prefix("Dim "))
+                .or_else(|| trimmed.strip_prefix("Fact_"))
+                .or_else(|| trimmed.strip_prefix("fact_"))
+                .or_else(|| trimmed.strip_prefix("Fact "))
+                .or_else(|| trimmed.strip_prefix("Bridge_"))
+                .or_else(|| trimmed.strip_prefix("bridge_"))
+                .or_else(|| trimmed.strip_prefix("vw_"))
+                .or_else(|| trimmed.strip_prefix("VW_"))
+                .or_else(|| trimmed.strip_prefix("tbl_"))
+                .or_else(|| trimmed.strip_prefix("TBL_"))
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix("Dim")
+                        .filter(|rest| rest.chars().next().map(|c| c.is_uppercase()).unwrap_or(false))
+                })
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix("Fact")
+                        .filter(|rest| rest.chars().next().map(|c| c.is_uppercase()).unwrap_or(false))
+                })
+                .unwrap_or(trimmed)
+        }
+        .trim();
         let cleaned = if stripped.is_empty() { trimmed } else { stripped };
-        cleaned.replace('_', " ")
+        let words: Vec<String> = cleaned
+            .replace('_', " ")
+            .split_whitespace()
+            .map(|w| {
+                if w.chars().all(|c| !c.is_uppercase()) {
+                    let mut chars = w.chars();
+                    match chars.next() {
+                        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                        None => String::new(),
+                    }
+                } else {
+                    w.to_string()
+                }
+            })
+            .collect();
+        let titled = words.join(" ");
+        if titled.eq_ignore_ascii_case("dates") {
+            "Date".to_string()
+        } else if titled.is_empty() {
+            trimmed.to_string()
+        } else {
+            titled
+        }
     };
     let is_technical_table = |raw: &str| -> bool {
         let lower = raw.trim().to_lowercase();
@@ -1084,6 +1128,14 @@ pub fn draft_from_models(
                 &concepts_out[existing_idx].provenance,
             ) {
                 for e in &entries {
+                    if !e.table.eq_ignore_ascii_case(&concepts_out[existing_idx].name)
+                        && !concepts_out[existing_idx]
+                            .synonyms
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case(&e.table))
+                    {
+                        concepts_out[existing_idx].synonyms.push(e.table.clone());
+                    }
                     let already = concepts_out[existing_idx].bindings.iter().any(|b| {
                         b.model_id.eq_ignore_ascii_case(&e.model.model_id)
                             && b.table.eq_ignore_ascii_case(&e.table)
@@ -1173,6 +1225,160 @@ pub fn draft_from_models(
             provenance: prov.clone(),
         });
         concept_idx_by_slug.insert(cname_slug, idx);
+    }
+
+    // Auto-draft conformed cross-model links for multi-model star-schema concepts whose bindings
+    // span >= 2 distinct semantic models (e.g. conformed Date or Account across models).
+    // Uses safe_treatas ONLY when key type families match (and key names match or both are dates);
+    // falls back to steward_only when key types differ (e.g. DateTime vs Int64 DateKey).
+    let key_type_family = |dt: &str| -> &'static str {
+        let l = dt.trim().to_lowercase();
+        if l.contains("int") || l.contains("whole") {
+            "int"
+        } else if l.contains("date") || l.contains("time") {
+            "date"
+        } else if l.contains("string") || l.contains("text") {
+            "string"
+        } else if l.contains("decimal") || l.contains("double") || l.contains("currency") {
+            "num"
+        } else {
+            "other"
+        }
+    };
+    let lookup_col_type = |model_id: &str, table: &str, col: &str| -> String {
+        live_models
+            .iter()
+            .find(|m| m.model_id.eq_ignore_ascii_case(model_id))
+            .and_then(|m| {
+                m.columns
+                    .iter()
+                    .find(|c| c.table.eq_ignore_ascii_case(table) && c.name.eq_ignore_ascii_case(col))
+                    .map(|c| c.data_type.clone())
+            })
+            .unwrap_or_default()
+    };
+    let lookup_model_name = |model_id: &str| -> String {
+        live_models
+            .iter()
+            .find(|m| m.model_id.eq_ignore_ascii_case(model_id))
+            .map(|m| m.model_name.clone())
+            .unwrap_or_else(|| model_id.to_string())
+    };
+    let mut existing_cross_pairs: HashSet<(String, String, String)> = links_out
+        .iter()
+        .filter(|l| !l.from.model_id.eq_ignore_ascii_case(&l.to.model_id))
+        .map(|l| {
+            let a = l.from.model_id.to_lowercase();
+            let b = l.to.model_id.to_lowercase();
+            if a <= b {
+                (l.concept_id.to_lowercase(), a, b)
+            } else {
+                (l.concept_id.to_lowercase(), b, a)
+            }
+        })
+        .collect();
+    for c in &concepts_out {
+        if c.bindings.len() < 2 {
+            continue;
+        }
+        let anchor = &c.bindings[0];
+        let anchor_type = lookup_col_type(&anchor.model_id, &anchor.table, &anchor.key_column);
+        let anchor_fam = key_type_family(&anchor_type);
+        for other in c.bindings.iter().skip(1) {
+            if anchor.model_id.eq_ignore_ascii_case(&other.model_id) {
+                continue;
+            }
+            let (m1, m2) = if anchor.model_id.to_lowercase() <= other.model_id.to_lowercase() {
+                (anchor.model_id.to_lowercase(), other.model_id.to_lowercase())
+            } else {
+                (other.model_id.to_lowercase(), anchor.model_id.to_lowercase())
+            };
+            if !existing_cross_pairs.insert((c.id.to_lowercase(), m1, m2)) {
+                continue;
+            }
+            let base_lid = format!(
+                "link.conformed.{}.{}.{}",
+                slug(&c.name),
+                slug(&anchor.model_id),
+                slug(&other.model_id)
+            );
+            let mut lid = base_lid.clone();
+            let mut l_seq = 2usize;
+            while !used_link_ids.insert(lid.clone()) {
+                lid = format!("{base_lid}_{l_seq}");
+                l_seq += 1;
+            }
+            if let Some(cert_link) = existing_links
+                .get(lid.as_str())
+                .filter(|l| is_steward_preserved(&l.state, l.locked, &l.provenance))
+            {
+                links_out.push((*cert_link).clone());
+                continue;
+            }
+            let other_type = lookup_col_type(&other.model_id, &other.table, &other.key_column);
+            let other_fam = key_type_family(&other_type);
+            let same_key_name = anchor.key_column.eq_ignore_ascii_case(&other.key_column);
+            let safe_key_match = anchor_fam != "other"
+                && anchor_fam == other_fam
+                && (same_key_name || anchor_fam == "date");
+            let prev_l = existing_links.get(lid.as_str()).copied();
+            let desc = format!(
+                "Conformed {} entity shared between {} ({}) and {} ({}).",
+                c.name,
+                lookup_model_name(&anchor.model_id),
+                anchor.table,
+                lookup_model_name(&other.model_id),
+                other.table
+            );
+            links_out.push(OntologyLink {
+                id: lid,
+                concept_id: c.id.clone(),
+                namespace: prev_l.and_then(|p| p.namespace.clone()),
+                predicate: prev_l
+                    .and_then(|p| p.predicate.clone())
+                    .or_else(|| Some("conforms_to".into())),
+                inverse_predicate: prev_l
+                    .and_then(|p| p.inverse_predicate.clone())
+                    .or_else(|| Some("conforms_to".into())),
+                from_concept_id: prev_l.and_then(|p| p.from_concept_id.clone()),
+                to_concept_id: prev_l.and_then(|p| p.to_concept_id.clone()),
+                scope: Some("cross_model".into()),
+                join_table_free: prev_l.map(|p| p.join_table_free).unwrap_or(false),
+                description: prev_l
+                    .filter(|p| !p.description.trim().is_empty())
+                    .map(|p| p.description.clone())
+                    .unwrap_or(desc),
+                from: ColumnRef {
+                    model_id: anchor.model_id.clone(),
+                    table: anchor.table.clone(),
+                    column: anchor.key_column.clone(),
+                },
+                to: ColumnRef {
+                    model_id: other.model_id.clone(),
+                    table: other.table.clone(),
+                    column: other.key_column.clone(),
+                },
+                cardinality: "1:1".into(),
+                join_safety: if safe_key_match {
+                    "safe_treatas".into()
+                } else {
+                    "steward_only".into()
+                },
+                xref: None,
+                grain_rule: None,
+                verification: LinkVerification {
+                    overlap_pct: 100.0,
+                    from_unique_pct: 100.0,
+                    to_unique_pct: 100.0,
+                    null_key_pct: 0.0,
+                    coincidence_passed: safe_key_match,
+                    verified_at: now.clone(),
+                },
+                state: "auto".into(),
+                locked: false,
+                provenance: prov.clone(),
+            });
+        }
     }
 
     // Preserve custom steward/certified/locked semantic links (including intra-model and concept-to-concept links)
@@ -1323,7 +1529,8 @@ pub fn draft_from_models(
             let is_bidir = r.cross_filtering.to_lowercase().contains("both");
             let fl = r.from_table.to_lowercase();
             let tl = r.to_table.to_lowercase();
-            let from_is_dim = fl.starts_with("dim") && tl.starts_with("fact");
+            let from_is_dim = (fl.starts_with("dim") || fl.contains("_dim_"))
+                && (tl.starts_with("fact") || tl.contains("_fact_"));
             let (inferred_pred, inferred_inv) = if is_bidir {
                 ("relates_to", "relates_to")
             } else if from_is_dim {

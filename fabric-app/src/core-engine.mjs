@@ -257,18 +257,47 @@ export function planOntologyChange(base, candidate) {
   checkCollection("link", base.links, candidate.links);
   checkCollection("rule", base.rules, candidate.rules);
 
-  // Propagate concept changes to child concepts and metrics bound to modified concepts' models,
-  // while never marking unrelated locked sibling metrics on a model as modified when only a single metric changed.
+  // Propagate concept changes transitively across extends inheritance, connected semantic links,
+  // targeting rules, and metrics bound to modified concepts' models, while never marking unrelated
+  // locked sibling metrics on a model as modified when only a single metric changed.
   const modifiedConceptModels = new Set();
+  const conceptIds = new Set((candidate.concepts || []).map((c) => c.id));
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const c of candidate.concepts || []) {
+      if (c.extends && affectedIds.has(c.extends) && !affectedIds.has(c.id)) {
+        affectedIds.add(c.id);
+        changed = true;
+      }
+    }
+  }
+  const directlyAffectedConcepts = new Set([...affectedIds].filter((id) => conceptIds.has(id)));
   for (const c of candidate.concepts || []) {
-    if (c.extends && affectedIds.has(c.extends)) affectedIds.add(c.id);
-    if (affectedIds.has(c.id)) {
+    if (directlyAffectedConcepts.has(c.id)) {
       for (const b of c.bindings || []) {
         if (b.modelId) {
           affectedModels.add(b.modelId);
           modifiedConceptModels.add(b.modelId);
         }
       }
+    }
+  }
+  for (const l of candidate.links || []) {
+    if (
+      affectedIds.has(l.id) ||
+      (l.fromConceptId && directlyAffectedConcepts.has(l.fromConceptId)) ||
+      (l.toConceptId && directlyAffectedConcepts.has(l.toConceptId)) ||
+      (l.conceptId && directlyAffectedConcepts.has(l.conceptId))
+    ) {
+      affectedIds.add(l.id);
+      if (l.from?.modelId) affectedModels.add(l.from.modelId);
+      if (l.to?.modelId) affectedModels.add(l.to.modelId);
+    }
+  }
+  for (const r of candidate.rules || []) {
+    if (Array.isArray(r.targets) && r.targets.some((tid) => affectedIds.has(tid))) {
+      affectedIds.add(r.id);
     }
   }
   for (const m of candidate.metrics || []) {
@@ -311,28 +340,71 @@ export function planOntologyChange(base, candidate) {
   };
 }
 
-export function shortestGraphPath(ont, fromId, toId, maxHops = 4) {
-  const concepts = new Map((ont.concepts || []).map((c) => [c.id, c]));
-  if (!concepts.has(fromId) || !concepts.has(toId)) {
+export function shortestGraphPath(ont, fromQuery, toQuery, maxHops = 4) {
+  const nodesById = new Map();
+  const resolveNodeId = (q) => {
+    const raw = String(q || "").trim();
+    if (!raw) return null;
+    const ql = raw.toLowerCase();
+    for (const c of ont.concepts || []) {
+      if (c.id.toLowerCase() === ql) return c.id;
+    }
+    for (const m of ont.metrics || []) {
+      if (m.id.toLowerCase() === ql) return m.id;
+    }
+    for (const c of ont.concepts || []) {
+      if (String(c.name || "").toLowerCase() === ql || (c.synonyms || []).some((s) => String(s).toLowerCase() === ql)) {
+        return c.id;
+      }
+    }
+    for (const m of ont.metrics || []) {
+      if (
+        String(m.name || "").toLowerCase() === ql ||
+        (m.synonyms || []).some((s) => String(s).toLowerCase() === ql) ||
+        (m.bindings || []).some((b) => String(b.measure || "").toLowerCase() === ql)
+      ) {
+        return m.id;
+      }
+    }
+    return null;
+  };
+
+  for (const c of ont.concepts || []) {
+    nodesById.set(c.id, { id: c.id, kind: "concept", name: c.name || c.id });
+  }
+  for (const m of ont.metrics || []) {
+    nodesById.set(m.id, { id: m.id, kind: "metric", name: m.name || m.id });
+  }
+
+  const fromId = resolveNodeId(fromQuery);
+  const toId = resolveNodeId(toQuery);
+  if (!fromId || !toId || !nodesById.has(fromId) || !nodesById.has(toId)) {
     return { found: false, hops: 0, nodes: [], edges: [] };
   }
+  if (fromId === toId) {
+    return { found: true, hops: 0, nodes: [nodesById.get(fromId)], edges: [], summary: nodesById.get(fromId).name };
+  }
+
   const adj = new Map();
   const addEdge = (a, b, edge) => {
     if (!adj.has(a)) adj.set(a, []);
     adj.get(a).push({ next: b, edge });
   };
+
   for (const l of ont.links || []) {
     if (!l.fromConceptId || !l.toConceptId || l.fromConceptId === l.toConceptId) continue;
     const pred = l.predicate || "relates_to";
     const inv = l.inversePredicate || "relates_to";
     const filterable = l.joinSafety === "safe_treatas";
+    const fromName = nodesById.get(l.fromConceptId)?.name || l.fromConceptId;
+    const toName = nodesById.get(l.toConceptId)?.name || l.toConceptId;
     addEdge(l.fromConceptId, l.toConceptId, {
       from: l.fromConceptId,
       to: l.toConceptId,
       predicate: pred,
       inverse_predicate: inv,
       can_filter_cross_model: filterable,
-      description: l.description || `${concepts.get(l.fromConceptId)?.name || l.fromConceptId} ${pred} ${concepts.get(l.toConceptId)?.name || l.toConceptId}`,
+      description: l.description || `${fromName} ${pred} ${toName}`,
     });
     addEdge(l.toConceptId, l.fromConceptId, {
       from: l.toConceptId,
@@ -340,8 +412,73 @@ export function shortestGraphPath(ont, fromId, toId, maxHops = 4) {
       predicate: inv,
       inverse_predicate: pred,
       can_filter_cross_model: filterable,
-      description: l.description || `${concepts.get(l.toConceptId)?.name || l.toConceptId} ${inv} ${concepts.get(l.fromConceptId)?.name || l.fromConceptId}`,
+      description: l.description || `${toName} ${inv} ${fromName}`,
     });
+  }
+
+  // Entity inheritance edges (extends)
+  for (const c of ont.concepts || []) {
+    if (c.extends && nodesById.has(c.extends) && c.extends !== c.id) {
+      const parentName = nodesById.get(c.extends).name;
+      addEdge(c.id, c.extends, {
+        from: c.id,
+        to: c.extends,
+        predicate: "inherits_from",
+        inverse_predicate: "subtypes",
+        can_filter_cross_model: false,
+        description: `${c.name} inherits from ${parentName}`,
+      });
+      addEdge(c.extends, c.id, {
+        from: c.extends,
+        to: c.id,
+        predicate: "subtypes",
+        inverse_predicate: "inherits_from",
+        can_filter_cross_model: false,
+        description: `${parentName} is specialized by ${c.name}`,
+      });
+    }
+  }
+
+  // Metric-to-concept attachment edges (preferring matching table or active fact table in same model)
+  const factOutCount = new Map();
+  for (const l of ont.links || []) {
+    if (l.fromConceptId) factOutCount.set(l.fromConceptId, (factOutCount.get(l.fromConceptId) || 0) + 1);
+  }
+  const conceptsByModel = new Map();
+  for (const c of ont.concepts || []) {
+    for (const b of c.bindings || []) {
+      if (!b.modelId) continue;
+      if (!conceptsByModel.has(b.modelId)) conceptsByModel.set(b.modelId, []);
+      conceptsByModel.get(b.modelId).push({ concept: c, table: String(b.table || "").toLowerCase() });
+    }
+  }
+  for (const m of ont.metrics || []) {
+    const binding = (m.bindings || []).find((b) => b.role === "canonical") || m.bindings?.[0];
+    const mid = m.ownerModelId || binding?.modelId;
+    if (!mid || !conceptsByModel.has(mid)) continue;
+    const candidates = conceptsByModel.get(mid);
+    const bt = String(binding?.table || "").toLowerCase();
+    const matched =
+      candidates.find((x) => bt && x.table === bt)?.concept ||
+      [...candidates].sort((a, b) => (factOutCount.get(b.concept.id) || 0) - (factOutCount.get(a.concept.id) || 0))[0]?.concept;
+    if (matched) {
+      addEdge(m.id, matched.id, {
+        from: m.id,
+        to: matched.id,
+        predicate: "measures",
+        inverse_predicate: "measured_by",
+        can_filter_cross_model: false,
+        description: `${m.name} measures ${matched.name}`,
+      });
+      addEdge(matched.id, m.id, {
+        from: matched.id,
+        to: m.id,
+        predicate: "measured_by",
+        inverse_predicate: "measures",
+        can_filter_cross_model: false,
+        description: `${matched.name} is measured by ${m.name}`,
+      });
+    }
   }
 
   const queue = [[fromId, []]];
@@ -350,11 +487,15 @@ export function shortestGraphPath(ont, fromId, toId, maxHops = 4) {
     const [curr, path] = queue.shift();
     if (curr === toId) {
       const nodeIds = [fromId, ...path.map((e) => e.to)];
+      const summary = path
+        .map((e) => `${nodesById.get(e.from)?.name || e.from} ${e.predicate.replace(/_/g, " ")} ${nodesById.get(e.to)?.name || e.to}`)
+        .join(", ");
       return {
         found: true,
         hops: path.length,
-        nodes: nodeIds.map((id) => ({ id, kind: "concept", name: concepts.get(id)?.name || id })),
+        nodes: nodeIds.map((id) => nodesById.get(id) || { id, kind: "concept", name: id }),
         edges: path,
+        summary,
       };
     }
     if (path.length >= maxHops) continue;
@@ -366,6 +507,121 @@ export function shortestGraphPath(ont, fromId, toId, maxHops = 4) {
     }
   }
   return { found: false, hops: 0, nodes: [], edges: [] };
+}
+
+function ttlId(raw) {
+  const s = String(raw || "item").replace(/[^A-Za-z0-9_]/g, "_");
+  return /^[A-Za-z_]/.test(s) ? s : `n_${s}`;
+}
+
+function ttlEsc(raw) {
+  return String(raw || "")
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\r?\n/g, "\\n");
+}
+
+function xmlEsc(raw) {
+  return String(raw || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+export function exportRdfTurtle(ont) {
+  const lines = [
+    "@prefix owl: <http://www.w3.org/2002/07/owl#> .",
+    "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .",
+    "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .",
+    "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .",
+    "@prefix ofo: <https://open-fabric-ontology.org/ns#> .",
+    "",
+    `ofo:ontology a owl:Ontology ; rdfs:label "${ttlEsc(ont.version || "v1")}" .`,
+  ];
+  for (const ns of ont.namespaces || []) {
+    lines.push(`ofo:ns_${ttlId(ns.id || ns.prefix)} a ofo:Namespace ; rdfs:label "${ttlEsc(ns.name || ns.prefix || ns.id)}" .`);
+  }
+  for (const sp of ont.sharedProperties || []) {
+    lines.push(`ofo:sp_${ttlId(sp.id || sp.name)} a owl:DatatypeProperty ; rdfs:label "${ttlEsc(sp.name || sp.id)}" ; ofo:dataType "${ttlEsc(sp.dataType || "String")}" .`);
+  }
+  for (const c of ont.concepts || []) {
+    const cid = ttlId(c.id);
+    const parts = [`a owl:Class`, `rdfs:label "${ttlEsc(c.name || c.id)}"`];
+    if (c.description) parts.push(`rdfs:comment "${ttlEsc(c.description)}"`);
+    if (c.extends) parts.push(`rdfs:subClassOf ofo:${ttlId(c.extends)}`);
+    if (c.keyless) parts.push(`ofo:keyless true`);
+    if (c.namespace) parts.push(`ofo:namespace "${ttlEsc(c.namespace)}"`);
+    for (const syn of c.synonyms || []) parts.push(`ofo:synonym "${ttlEsc(syn)}"`);
+    lines.push(`ofo:${cid} ${parts.join(" ; ")} .`);
+    for (const prop of c.properties || []) {
+      lines.push(
+        `ofo:${cid}_${ttlId(prop.name)} a owl:DatatypeProperty ; rdfs:domain ofo:${cid} ; rdfs:label "${ttlEsc(prop.name)}" ; ofo:dataType "${ttlEsc(prop.dataType || "String")}" .`
+      );
+    }
+  }
+  for (const l of ont.links || []) {
+    const lid = ttlId(l.id);
+    const parts = [`a owl:ObjectProperty`, `rdfs:label "${ttlEsc(l.predicate || "relates_to")}"`];
+    if (l.inversePredicate) parts.push(`ofo:inversePredicate "${ttlEsc(l.inversePredicate)}"`);
+    if (l.fromConceptId) parts.push(`rdfs:domain ofo:${ttlId(l.fromConceptId)}`);
+    if (l.toConceptId) parts.push(`rdfs:range ofo:${ttlId(l.toConceptId)}`);
+    if (l.scope) parts.push(`ofo:scope "${ttlEsc(l.scope)}"`);
+    if (l.description) parts.push(`rdfs:comment "${ttlEsc(l.description)}"`);
+    lines.push(`ofo:${lid} ${parts.join(" ; ")} .`);
+  }
+  for (const m of ont.metrics || []) {
+    const mid = ttlId(m.id);
+    const parts = [`a ofo:Metric`, `rdfs:label "${ttlEsc(m.name || m.id)}"`, `ofo:state "${ttlEsc(m.state || "auto")}"`];
+    if (m.description) parts.push(`rdfs:comment "${ttlEsc(m.description)}"`);
+    const bind = (m.bindings || []).find((b) => b.role === "canonical") || m.bindings?.[0];
+    if (bind?.measure) parts.push(`ofo:canonicalMeasure "${ttlEsc(bind.measure)}"`);
+    lines.push(`ofo:${mid} ${parts.join(" ; ")} .`);
+  }
+  for (const r of ont.rules || []) {
+    const rid = ttlId(r.id);
+    const parts = [
+      `a ofo:BusinessRule`,
+      `rdfs:label "${ttlEsc(r.name || r.id)}"`,
+      `ofo:severity "${ttlEsc(r.severity || "guidance")}"`,
+      `rdfs:comment "${ttlEsc(r.statement || "")}"`,
+    ];
+    for (const tid of r.targets || []) parts.push(`ofo:appliesTo ofo:${ttlId(tid)}`);
+    lines.push(`ofo:${rid} ${parts.join(" ; ")} .`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export function exportRdfOwl(ont) {
+  const lines = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#" xmlns:owl="http://www.w3.org/2002/07/owl#" xmlns:ofo="https://open-fabric-ontology.org/ns#">',
+    `  <owl:Ontology rdf:about="https://open-fabric-ontology.org/ns#ontology"><rdfs:label>${xmlEsc(ont.version || "v1")}</rdfs:label></owl:Ontology>`,
+  ];
+  for (const c of ont.concepts || []) {
+    const cid = ttlId(c.id);
+    lines.push(`  <owl:Class rdf:about="https://open-fabric-ontology.org/ns#${cid}">`);
+    lines.push(`    <rdfs:label>${xmlEsc(c.name || c.id)}</rdfs:label>`);
+    if (c.description) lines.push(`    <rdfs:comment>${xmlEsc(c.description)}</rdfs:comment>`);
+    if (c.extends) lines.push(`    <rdfs:subClassOf rdf:resource="https://open-fabric-ontology.org/ns#${ttlId(c.extends)}"/>`);
+    lines.push("  </owl:Class>");
+  }
+  for (const l of ont.links || []) {
+    const lid = ttlId(l.id);
+    lines.push(`  <owl:ObjectProperty rdf:about="https://open-fabric-ontology.org/ns#${lid}">`);
+    lines.push(`    <rdfs:label>${xmlEsc(l.predicate || "relates_to")}</rdfs:label>`);
+    if (l.fromConceptId) lines.push(`    <rdfs:domain rdf:resource="https://open-fabric-ontology.org/ns#${ttlId(l.fromConceptId)}"/>`);
+    if (l.toConceptId) lines.push(`    <rdfs:range rdf:resource="https://open-fabric-ontology.org/ns#${ttlId(l.toConceptId)}"/>`);
+    lines.push("  </owl:ObjectProperty>");
+  }
+  for (const m of ont.metrics || []) {
+    lines.push(`  <ofo:Metric rdf:about="https://open-fabric-ontology.org/ns#${ttlId(m.id)}"><rdfs:label>${xmlEsc(m.name || m.id)}</rdfs:label></ofo:Metric>`);
+  }
+  for (const r of ont.rules || []) {
+    lines.push(`  <ofo:BusinessRule rdf:about="https://open-fabric-ontology.org/ns#${ttlId(r.id)}"><rdfs:label>${xmlEsc(r.name || r.id)}</rdfs:label><rdfs:comment>${xmlEsc(r.statement || "")}</rdfs:comment></ofo:BusinessRule>`);
+  }
+  lines.push("</rdf:RDF>");
+  return `${lines.join("\n")}\n`;
 }
 
 export function scanSensitiveText(texts) {

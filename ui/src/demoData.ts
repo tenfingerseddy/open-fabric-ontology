@@ -200,7 +200,7 @@ export function demoWorld(): World {
   for (const [id, r] of Object.entries(ROWS))
     items[id] = {
       id, name: r.n, type: r.t, area: r.a, status: r.s, models: r.m, desc: r.d, short: r.one, syn: r.syn, sentence: r.sent, sample: r.live,
-      who: `${r.a}, looked after by ${PEOPLE[r.a]}`, keeper: PEOPLE[r.a], rules: r.rules.map(([when, text]) => ({ when, text })), ioTitle: 'What counts',
+      who: `${r.a}, looked after by ${PEOPLE[r.a]}`, keeper: PEOPLE[r.a], rules: r.rules.map(([when, text]) => ({ when, text })), ownRules: r.rules.length, ioTitle: 'What counts',
       io: [['Includes', r.inc], ['Excludes', r.exc]], parent: r.p, from: r.from, ruleParents: r.inh, locked: !!r.lock, note: NOTES[id],
     };
   for (const [k, name] of Object.entries(MODELS)) {
