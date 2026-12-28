@@ -1,6 +1,6 @@
 # Open Fabric Ontology
 
-**No double up on TMDL. Use your existing Microsoft Fabric and Power BI Semantic Models with zero extra maintenance, and get every feature of Fabric Ontology plus more.**
+**No double up on TMDL. Use your existing Microsoft Fabric and Power BI Semantic Models directly with zero extra maintenance, and share certified business context across AI agents in one open OneLake JSON file.**
 
 `open-fabric-ontology` is an open, portable OneLake ontology format and single compiled Rust binary that connects AI agents (Claude, Copilot Studio, Cursor, VS Code, Foundry) **live** across all your Semantic Models on VertiPaq. Store shared certified business terms, synonyms, lineage, and cross-model links in a simple MIT JSON file in OneLake (versioned in Git), while keeping Calculation Groups, RLS, Field Parameters, and exact Decimals working directly on your existing models with no second copy to maintain and no 200-row cap.
 
@@ -32,20 +32,21 @@ Reproduce these measurements on your own Fabric workspace with `python3 bench/li
 | **YoY variance attribution (`explain`)** | 2,299 ms | **657 ms (3.50x)** | **14.3 ms (161x)** | Single MCP call replaces 8 serial queries |
 | **Typo + illegal ratio `SUM` guard** | 824 ms | **3.5 to 13.5 ms** | **3.5 to 13.5 ms** | Caught locally with 0 Fabric HTTP round-trips |
 
-## Why This Beats Native Fabric Ontology and Hosted Fabric IQ MCP
+## How This Compares to Fabric IQ Ontology and Hosted Fabric IQ MCP
 
-Microsoft's legacy preview Fabric Ontology retires on **January 31, 2027**, and existing preview ontology items do not auto-migrate in place. Meanwhile, hosted Fabric IQ MCP still leaves AI agents burning serial turns on schema hunting, variance breakdowns, and blank-cell troubleshooting.
+Microsoft's **old preview Fabric Ontology experience** retires on **January 31, 2027**, and existing preview items require manual migration into the new preview ontology experience. Both Fabric Ontology experiences are broad Fabric-wide modeling items (covering Lakehouses, Eventhouses, Warehouses, SQL databases, natural-language rules, namespaces, optional Fabric Graph GQL, and a portal canvas).
 
-Keeping your shared definitions in an open MIT JSON file in OneLake (`Files/ontology/v1/`) means your ontology never breaks when preview items churn, works in GitOps CI, and queries your live VertiPaq Semantic Models directly.
+`open-fabric-ontology` is intentionally focused on **live Power BI and Fabric Semantic Models**: zero second preview item to maintain, open MIT JSON in OneLake (`Files/ontology/v1/`) with GitOps `plan`/`diff`/`rollback`, and a blazing-fast Rust MCP engine that cuts AI turns, latency, and Fabric API calls.
 
-| What matters | Legacy Fabric Ontology (retires Jan 31, 2027) | Hosted Fabric IQ MCP | `open-fabric-ontology` (MIT Rust) |
+| What matters for Semantic Models | Fabric IQ Ontology (Preview) | Hosted Fabric IQ MCP | `open-fabric-ontology` (MIT Rust) |
 |---|---|---|---|
-| **Source of truth** | Second preview copy that drifts and strips Calc Groups, RLS, Field Parameters, and M | Live Semantic Models | **Live Semantic Models directly on VertiPaq (0 copies)** |
-| **Portable shared ontology** | Tied to preview Fabric item; manual migration required | No GitOps portable ontology | **Open MIT JSON in OneLake or Git with `plan`, `diff`, `publish`, `rollback`** |
-| **AI turn efficiency** | Rigid 2-tool surface, 200-row cap, `Decimal` null bug in Graph | Serial explore + manual DAX retries | **Single-shot parallel `explain`, automatic batch fusion, inline `valid_values` hints** |
-| **Discovery at scale** | Manual model merge and refresh | Live round-trips per session | **1 fused `INFO.VIEW.*` call per model (-75% API load) + `< 2 ms` FTS5 & Vector Spotlight** |
-| **Auth and isolation** | No Service Principal MCP auth | Interactive user auth | **Work-account login, `az login` (isolated per `AZURE_CONFIG_DIR`), Service Principal, and OBO Bearer RLS** |
-| **Guardrails** | Passive text notes | Model errors after round-trip | **Pre-flight blocks bad ratio `SUM`/`SUMX`, warns on disconnected joins and KPI formula conflicts** |
+| **Source of truth** | Separate preview Fabric ontology item (old experience retires Jan 31, 2027) | Live Semantic Models | **Live Semantic Models directly on VertiPaq (0 extra items)** |
+| **Portable shared ontology** | Tied to Fabric preview item; RDF/Turtle export | No GitOps portable ontology | **Open MIT JSON in OneLake or Git with `plan`, `diff`, `publish`, `rollback`** |
+| **AI turn efficiency** | Built-in portal / Fabric agent experiences | Serial explore + manual DAX retries | **Single-call fused `explain`, automatic batch fusion, inline `valid_values` hints** |
+| **Discovery at scale** | Manual item generation / sync | Live round-trips per session | **1 fused `INFO.VIEW.*` call per model (-75% API load) + `< 2 ms` FTS5 & Vector Spotlight** |
+| **Auth and isolation** | Fabric workspace / item permissions | Interactive user auth | **Work-account login, `az login` (isolated per `AZURE_CONFIG_DIR`), Service Principal, and OBO Bearer RLS** |
+| **Guardrails** | Natural-language rules + source security | Model errors after round-trip | **Pre-flight blocks bad ratio `SUM`/`SUMX`, warns on disconnected joins and KPI formula conflicts** |
+| **Non-Semantic-Model sources & GQL** | Lakehouse, Eventhouse, Warehouse, SQL, optional Graph GQL, portal UI | Semantic Models | **Out of scope (Semantic Models only; headless CLI + MCP/HTTP server)** |
 
 ## 30-Second Quickstart (No Rust Required)
 
