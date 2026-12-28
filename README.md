@@ -47,7 +47,8 @@ Microsoft's **old preview Fabric Ontology experience** retires on **January 31, 
 | **Auth and isolation** | Fabric workspace / item permissions | Interactive user auth | **Work-account login, `az login` (isolated per `AZURE_CONFIG_DIR`), Service Principal, and OBO Bearer RLS** |
 | **Rich ontology modeling** | Entities, properties, namespaces, inheritance, shared props, keyless entities | Schema only | **Full Semantic-Model parity: `namespaces[]`, `extends` inheritance (cycle-checked + inherited rules/props), `sharedProperties[]`, typed `properties[]`, and `keyless` entities** |
 | **Business rules & guardrails** | Natural-language rules + source security | Model errors after round-trip | **First-class `rules[]` (including namespace & inherited rules) surfaced inline on live `query`/`explain`, plus pre-flight ratio `SUM`/`SUMX` blocks, join checks, and KPI conflict warnings** |
-| **Non-Semantic-Model sources & GQL** | Lakehouse, Eventhouse, Warehouse, SQL, optional Graph GQL, portal UI | Semantic Models | **Out of scope (Semantic Models only; headless CLI + MCP/HTTP server)** |
+| **Relationships & graph traversal** | Named relationships + optional materialized Fabric Graph (GQL) | Schema joins only | **Named semantic verbs (`places`, `supplies`) across intra-model & cross-model join-table-free links + `< 2 ms` in-memory shortest-path, reachability, and impact traversal (no separate Graph item)** |
+| **Non-Semantic-Model sources & portal UI** | Lakehouse, Eventhouse, Warehouse, SQL, portal canvas | Semantic Models | **Out of scope (Pure Semantic Models only; headless CLI + MCP/HTTP server)** |
 
 ## 30-Second Quickstart (No Rust Required)
 
@@ -123,7 +124,7 @@ open-fabric-ontology --ontology "onelake://Finance Prod/Corp.Lakehouse/Files/ont
 
 5. **`ontology_search`:** Searches models, namespaces, shared properties, concepts (and typed properties), metrics, links, business rules, and synonyms in `< 2 ms` via local SQLite FTS5.
 6. **`ontology_resolve`:** Resolves a business term, namespace-qualified name (`finance.Revenue`), synonym, or DAX reference to its canonical metric or concept (with inherited `effectiveProperties`, `ancestors`, and matching business rules), preferring `certified` items and flagging `conflicted` terms.
-7. **`ontology_lineage`:** Returns full provenance, owning model bindings, inheritance chain, effective properties, DAX/schema hashes, additivity safety, verified cross-model links, and governing business rules.
+7. **`ontology_lineage`:** Returns full provenance, owning model bindings, inheritance chain, effective properties, DAX/schema hashes, additivity safety, governing business rules, and `< 2 ms` in-memory multi-hop ontology graph traversal (`target` shortest path, `max_hops` reachability, and downstream impact).
 
 ## Shared Portable OneLake Ontology, GitOps, and Apache Ossie Export
 

@@ -252,7 +252,9 @@ async fn http_ont_lineage(
         .as_str()
         .or_else(|| body["name"].as_str())
         .unwrap_or("");
-    eng.ontology_lineage(id_or_name)
+    let target = body["target"].as_str().filter(|s| !s.trim().is_empty());
+    let max_hops = body["max_hops"].as_u64().map(|v| v as usize);
+    eng.ontology_lineage_with_options(id_or_name, target, max_hops)
         .await
         .map(Json)
         .map_err(err_resp)

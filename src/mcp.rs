@@ -35,7 +35,7 @@ pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "discover",
-            "description": "Search live Fabric models, tables, columns, and measures (<2 ms). Use query to prune wide schemas.",
+            "description": "Search live Fabric models, tables, columns, measures (<2 ms). Use query to prune wide schemas.",
             "annotations": readonly_annotations("Discover Models", true),
             "inputSchema": {
                 "type": "object",
@@ -49,7 +49,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "peek",
-            "description": "List real distinct values of a column (server-side search on large columns; model/table optional).",
+            "description": "List distinct values of a column (server-side search; model/table optional).",
             "annotations": readonly_annotations("Peek Values", true),
             "inputSchema": {
                 "type": "object",
@@ -65,7 +65,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "query",
-            "description": "Run 1-12 parallel read-only queries (structured or EVALUATE DAX). Omit model on structured queries to auto-route certified KPIs/synonyms directly; returns rows, owning model, and additive row totals.",
+            "description": "Run 1-12 parallel read-only queries (structured or EVALUATE DAX). Omit model to auto-route certified KPIs/synonyms; returns rows, owning model, additive totals.",
             "annotations": readonly_annotations("Query Models", true),
             "inputSchema": {
                 "type": "object",
@@ -86,7 +86,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "explain",
-            "description": "1-shot top drivers (+other_dimensions), YoY variance (compare_filters), or blank root-cause (+valid_values). Omit model to auto-route certified KPIs/synonyms.",
+            "description": "1-shot drivers (+other_dimensions), YoY variance (compare_filters), or blank diagnosis (+valid_values). Omit model to auto-route certified KPIs.",
             "annotations": readonly_annotations("Explain Metric", true),
             "inputSchema": {
                 "type": "object",
@@ -103,7 +103,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "ontology_search",
-            "description": "Search Virtual Ontology models, concepts, metrics, links, rules, and synonyms (<2 ms).",
+            "description": "Search ontology models, concepts, metrics, links, rules, synonyms (<2 ms).",
             "annotations": readonly_annotations("Search Ontology", false),
             "inputSchema": {
                 "type": "object",
@@ -116,7 +116,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "ontology_resolve",
-            "description": "Resolve a business term or synonym to its certified metric/concept with owning modelName and modelStatus.",
+            "description": "Resolve business term/synonym to certified metric/concept with modelName and modelStatus.",
             "annotations": readonly_annotations("Resolve Term", false),
             "inputSchema": {
                 "type": "object",
@@ -129,12 +129,14 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "ontology_lineage",
-            "description": "Inspect provenance, bindings, safety, and links for an ontology metric or concept.",
+            "description": "Inspect provenance, bindings, links, impact graph, or shortest_path to target (<2 ms).",
             "annotations": readonly_annotations("Inspect Lineage", false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id_or_name": { "type": "string" }
+                    "id_or_name": { "type": "string" },
+                    "target": { "type": "string" },
+                    "max_hops": { "type": "integer" }
                 },
                 "required": ["id_or_name"]
             }
@@ -281,7 +283,11 @@ async fn dispatch_tool(engine: &RouterEngine, name: &str, args: Value) -> Result
                 .as_str()
                 .or_else(|| args["name"].as_str())
                 .ok_or_else(|| anyhow::anyhow!("missing 'id_or_name'"))?;
-            engine.ontology_lineage(id_or_name).await
+            let target = args["target"].as_str().filter(|s| !s.trim().is_empty());
+            let max_hops = args["max_hops"].as_u64().map(|v| v as usize);
+            engine
+                .ontology_lineage_with_options(id_or_name, target, max_hops)
+                .await
         }
         other => anyhow::bail!("Unknown tool: {other}"),
     }

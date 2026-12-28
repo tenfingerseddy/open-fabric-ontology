@@ -513,13 +513,58 @@ impl LocalCache {
             )?;
         }
         for l in &ont.links {
-            let label = format!("{}.{} -> {}.{}", l.from.table, l.from.column, l.to.table, l.to.column);
-            let mids = format!("{},{}", l.from.model_id, l.to.model_id);
+            let label = match l.predicate.as_deref().filter(|p| !p.trim().is_empty()) {
+                Some(pred) => format!(
+                    "{}.{} --{}--> {}.{}",
+                    l.from.table, l.from.column, pred, l.to.table, l.to.column
+                ),
+                None => format!(
+                    "{}.{} -> {}.{}",
+                    l.from.table, l.from.column, l.to.table, l.to.column
+                ),
+            };
+            let mids = if l.from.model_id == l.to.model_id {
+                l.from.model_id.clone()
+            } else {
+                format!("{},{}", l.from.model_id, l.to.model_id)
+            };
             let nst = ns_tokens(l.namespace.as_deref());
-            let syns = format!("{} {} {}", l.concept_id, l.join_safety, nst);
+            let mut syns_parts: Vec<String> = vec![l.concept_id.clone(), l.join_safety.clone()];
+            if !nst.is_empty() {
+                syns_parts.push(nst);
+            }
+            if let Some(pred) = &l.predicate {
+                syns_parts.push(pred.clone());
+            }
+            if let Some(inv) = &l.inverse_predicate {
+                syns_parts.push(inv.clone());
+            }
+            if let Some(fc) = &l.from_concept_id {
+                syns_parts.push(fc.clone());
+                if let Some(short) = fc.strip_prefix("concept.") {
+                    syns_parts.push(short.to_string());
+                }
+            }
+            if let Some(tc) = &l.to_concept_id {
+                syns_parts.push(tc.clone());
+                if let Some(short) = tc.strip_prefix("concept.") {
+                    syns_parts.push(short.to_string());
+                }
+            }
+            if let Some(sc) = &l.scope {
+                syns_parts.push(sc.clone());
+            }
+            if l.join_table_free {
+                syns_parts.push("join_table_free".to_string());
+            }
+            let desc = if l.description.trim().is_empty() {
+                l.cardinality.clone()
+            } else {
+                format!("{} ({})", l.description.trim(), l.cardinality)
+            };
             tx.execute(
                 "INSERT INTO ontology_fts VALUES (?1, 'link', ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![scope_key, l.id, label, l.state, mids, syns.trim(), l.cardinality],
+                params![scope_key, l.id, label, l.state, mids, syns_parts.join(" "), desc],
             )?;
         }
         for r in &ont.rules {

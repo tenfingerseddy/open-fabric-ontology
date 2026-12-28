@@ -2164,6 +2164,9 @@ impl RouterEngine {
                     Vec::new();
                 let mut blocked_links: Vec<&crate::ontology::OntologyLink> = Vec::new();
                 for l in &ont.links {
+                    if l.scope.as_deref() == Some("intra_model") {
+                        continue;
+                    }
                     let pair = if l.from.model_id.eq_ignore_ascii_case(&src.model_id)
                         && l.to.model_id.eq_ignore_ascii_case(&dst.model_id)
                     {
@@ -4546,11 +4549,21 @@ impl RouterEngine {
         Ok(vector::export_spotlight_json(&schema, ont.as_ref()))
     }
 
-    /// Tool 7: `ontology_lineage` — full provenance, model bindings, hashes, and verified links.
+    /// Tool 7: `ontology_lineage` — full provenance, model bindings, hashes, verified links,
+    /// and `< 2 ms` in-memory multi-hop ontology graph traversal (`target` shortest path / `max_hops` impact & reachability).
     pub async fn ontology_lineage(&self, id_or_name: &str) -> Result<Value> {
+        self.ontology_lineage_with_options(id_or_name, None, None).await
+    }
+
+    pub async fn ontology_lineage_with_options(
+        &self,
+        id_or_name: &str,
+        target: Option<&str>,
+        max_hops: Option<usize>,
+    ) -> Result<Value> {
         let t0 = Instant::now();
         let ont = self.current_ontology(false).await?;
-        let mut res = ontology::get_lineage(&ont, id_or_name);
+        let mut res = ontology::get_lineage_with_graph(&ont, id_or_name, target, max_hops);
         res["ontology_version"] = json!(ont.version);
         res["elapsed_ms"] = json!(elapsed_ms(t0));
         Ok(res)

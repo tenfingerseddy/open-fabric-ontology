@@ -8011,4 +8011,817 @@ async fn regression_live_discover_and_explain_hardening() {
         "47h: draft_from_models preserves certified base, inherited, and keyless concepts across re-drafts (got: {kept_concepts:?})"
     );
     rich_srv.abort();
+
+    // 48. Milestone 3 (v1.7.0): Semantic Relationship Verbs (intra-model & cross-model, join-table-free links)
+    //     + < 2 ms In-Memory Multi-Hop Ontology Graph Traversal (shortest_path, reachable_neighborhood, impact_graph)
+    use open_fabric_ontology::ontology::{
+        impact_graph, reachable_neighborhood, shortest_path, ColumnRef, LinkVerification,
+        OntologyGraph, OntologyLink, OntologyModel,
+    };
+
+    // 48a. JSON Schema, MCP tool schema (mcp_tools_bytes <= 3800), and v1.0 link backward compatibility
+    let schema_v17: Value = serde_json::from_str(
+        &std::fs::read_to_string("schemas/virtual-ontology.v1.schema.json").unwrap(),
+    )
+    .unwrap();
+    let link_props = schema_v17["$defs"]["link"]["properties"].as_object().unwrap();
+    for field in [
+        "predicate",
+        "inversePredicate",
+        "fromConceptId",
+        "toConceptId",
+        "scope",
+        "joinTableFree",
+        "description",
+    ] {
+        assert!(
+            link_props.contains_key(field),
+            "48a: schema $defs/link missing '{field}'"
+        );
+    }
+    let mcp_tools_v17 = open_fabric_ontology::mcp::tool_definitions();
+    let mcp_bytes_v17 = serde_json::to_string(&mcp_tools_v17).unwrap().len();
+    assert!(
+        mcp_bytes_v17 <= 3780,
+        "48a: mcp_tools_bytes must stay <= 3780 (got: {mcp_bytes_v17})"
+    );
+    assert_eq!(mcp_tools_v17.as_array().unwrap().len(), 7, "48a: exact 7 read-only MCP tools");
+    let lineage_tool = mcp_tools_v17
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "ontology_lineage")
+        .unwrap();
+    assert_eq!(lineage_tool["inputSchema"]["required"], json!(["id_or_name"]));
+    assert!(lineage_tool["inputSchema"]["properties"].get("target").is_some());
+    assert!(lineage_tool["inputSchema"]["properties"].get("max_hops").is_some());
+
+    // Legacy v1.0 link without semantic fields round-trips cleanly with zero extra serialized fields
+    let legacy_link_json = json!({
+        "id": "link.legacy.customer",
+        "conceptId": "concept.customer",
+        "from": { "modelId": "sm-a", "table": "DimCustomer", "column": "CustomerId" },
+        "to": { "modelId": "sm-b", "table": "DimCustomer", "column": "CustomerId" },
+        "cardinality": "1:N",
+        "joinSafety": "safe_treatas",
+        "verification": {
+            "overlapPct": 100.0,
+            "fromUniquePct": 100.0,
+            "toUniquePct": 100.0,
+            "nullKeyPct": 0.0,
+            "coincidencePassed": true,
+            "verifiedAt": "2026-12-28T08:00:00Z"
+        },
+        "state": "certified",
+        "provenance": { "source": "steward", "updatedAt": "2026-12-28T08:00:00Z" }
+    });
+    let parsed_legacy_link: OntologyLink = serde_json::from_value(legacy_link_json).unwrap();
+    let reser_legacy_link = serde_json::to_value(&parsed_legacy_link).unwrap();
+    for unset_field in [
+        "predicate",
+        "inversePredicate",
+        "fromConceptId",
+        "toConceptId",
+        "scope",
+        "joinTableFree",
+        "description",
+    ] {
+        assert!(
+            reser_legacy_link.get(unset_field).is_none(),
+            "48a: unset v1.7 link field '{unset_field}' must skip serializing for v1.0 compatibility"
+        );
+    }
+
+    // 48b. Semantic relationship verbs: Customer --places--> Order --contains--> Product --supplied_by--> Supplier
+    let sem_prov = Provenance {
+        source: "steward".into(),
+        updated_at: "2026-12-28T09:00:00Z".into(),
+        actor: Some("steward@contoso.com".into()),
+        decision_ref: Some("ADR-300".into()),
+    };
+    let sem_verif = LinkVerification {
+        overlap_pct: 100.0,
+        from_unique_pct: 100.0,
+        to_unique_pct: 100.0,
+        null_key_pct: 0.0,
+        coincidence_passed: true,
+        verified_at: "2026-12-28T09:00:00Z".into(),
+    };
+    let mk_concept = |id: &str, name: &str, tbl: &str, key: &str, ext: Option<&str>| OntologyConcept {
+        id: id.into(),
+        name: name.into(),
+        description: format!("{name} entity"),
+        synonyms: vec![],
+        namespace: None,
+        extends: ext.map(str::to_string),
+        keyless: false,
+        key_type: "Int64".into(),
+        properties: vec![],
+        shared_property_refs: vec![],
+        bindings: vec![ConceptBinding {
+            model_id: "sm-commerce".into(),
+            table: tbl.into(),
+            key_column: key.into(),
+            label_column: None,
+            parent_column: None,
+            source_binding: None,
+        }],
+        state: "certified".into(),
+        locked: false,
+        provenance: sem_prov.clone(),
+    };
+    let sem_ont = VirtualOntology {
+        schema_version: "1.0".into(),
+        version: "v1.7.0-sem-1".into(),
+        generated_at: "2026-12-28T09:00:00Z".into(),
+        sha256: None,
+        namespaces: vec![],
+        shared_properties: vec![],
+        models: vec![OntologyModel {
+            model_id: "sm-commerce".into(),
+            workspace_id: "ws-commerce".into(),
+            workspace_name: "CommerceWS".into(),
+            name: "Commerce_SM".into(),
+            domain: "Commerce".into(),
+            namespace: None,
+            status: "certified".into(),
+            default_date_column: None,
+            schema_hash: "hash-commerce".into(),
+            refresh_gen: "gen-1".into(),
+            locked: false,
+            quality: None,
+        }],
+        concepts: vec![
+            mk_concept("concept.party", "Party", "DimParty", "PartyId", None),
+            mk_concept(
+                "concept.customer",
+                "Customer",
+                "DimCustomer",
+                "CustomerId",
+                Some("concept.party"),
+            ),
+            mk_concept(
+                "concept.enterprise_customer",
+                "EnterpriseCustomer",
+                "DimEnterpriseCustomer",
+                "CustomerId",
+                Some("concept.customer"),
+            ),
+            mk_concept("concept.order", "Order", "FactOrders", "OrderId", None),
+            mk_concept("concept.product", "Product", "DimProduct", "ProductId", None),
+            mk_concept("concept.supplier", "Supplier", "DimSupplier", "SupplierId", None),
+            mk_concept("concept.orphan", "OrphanEntity", "DimOrphan", "OrphanId", None),
+        ],
+        metrics: vec![OntologyMetric {
+            id: "metric.gross_orders".into(),
+            name: "Gross Orders".into(),
+            description: "Total gross order value".into(),
+            synonyms: vec!["Order Revenue".into()],
+            namespace: None,
+            unit: Some("USD".into()),
+            polarity: Some("higher_is_better".into()),
+            owner_model_id: Some("sm-commerce".into()),
+            owner_team: None,
+            safety: MetricSafety {
+                additivity: "additive".into(),
+                blocked_ops: vec![],
+                detected_by: "steward".into(),
+            },
+            bindings: vec![MetricBinding {
+                model_id: "sm-commerce".into(),
+                table: "FactOrders".into(),
+                measure: "Gross Orders".into(),
+                role: "canonical".into(),
+                grain: None,
+                default_date_axis: None,
+                dax_hash: None,
+                model_hash: None,
+                evidence_tier: Some("L1".into()),
+                formula_summary: None,
+                verified_at: None,
+            }],
+            state: "certified".into(),
+            locked: false,
+            provenance: sem_prov.clone(),
+        }],
+        links: vec![
+            OntologyLink {
+                id: "link.customer_places_order".into(),
+                concept_id: "concept.customer".into(),
+                namespace: None,
+                predicate: Some("places".into()),
+                inverse_predicate: Some("placed_by".into()),
+                from_concept_id: Some("concept.customer".into()),
+                to_concept_id: Some("concept.order".into()),
+                scope: Some("intra_model".into()),
+                join_table_free: true,
+                description: "Customer places sales orders directly without a bridge table".into(),
+                from: ColumnRef {
+                    model_id: "sm-commerce".into(),
+                    table: "DimCustomer".into(),
+                    column: "CustomerId".into(),
+                },
+                to: ColumnRef {
+                    model_id: "sm-commerce".into(),
+                    table: "FactOrders".into(),
+                    column: "CustomerId".into(),
+                },
+                cardinality: "1:N".into(),
+                join_safety: "safe_treatas".into(),
+                xref: None,
+                grain_rule: None,
+                verification: sem_verif.clone(),
+                state: "certified".into(),
+                locked: true,
+                provenance: sem_prov.clone(),
+            },
+            OntologyLink {
+                id: "link.order_contains_product".into(),
+                concept_id: "concept.order".into(),
+                namespace: None,
+                predicate: Some("contains".into()),
+                inverse_predicate: Some("contained_in".into()),
+                from_concept_id: Some("concept.order".into()),
+                to_concept_id: Some("concept.product".into()),
+                scope: Some("intra_model".into()),
+                join_table_free: true,
+                description: "Order line references product SKU directly".into(),
+                from: ColumnRef {
+                    model_id: "sm-commerce".into(),
+                    table: "FactOrders".into(),
+                    column: "ProductId".into(),
+                },
+                to: ColumnRef {
+                    model_id: "sm-commerce".into(),
+                    table: "DimProduct".into(),
+                    column: "ProductId".into(),
+                },
+                cardinality: "N:1".into(),
+                join_safety: "safe_treatas".into(),
+                xref: None,
+                grain_rule: None,
+                verification: sem_verif.clone(),
+                state: "certified".into(),
+                locked: false,
+                provenance: sem_prov.clone(),
+            },
+            OntologyLink {
+                id: "link.product_supplied_by_supplier".into(),
+                concept_id: "concept.product".into(),
+                namespace: None,
+                predicate: Some("supplied_by".into()),
+                inverse_predicate: Some("supplies".into()),
+                from_concept_id: Some("concept.product".into()),
+                to_concept_id: Some("concept.supplier".into()),
+                scope: Some("intra_model".into()),
+                join_table_free: true,
+                description: "Product is fulfilled by its primary vendor supplier".into(),
+                from: ColumnRef {
+                    model_id: "sm-commerce".into(),
+                    table: "DimProduct".into(),
+                    column: "SupplierId".into(),
+                },
+                to: ColumnRef {
+                    model_id: "sm-commerce".into(),
+                    table: "DimSupplier".into(),
+                    column: "SupplierId".into(),
+                },
+                cardinality: "N:1".into(),
+                join_safety: "safe_treatas".into(),
+                xref: None,
+                grain_rule: None,
+                verification: sem_verif.clone(),
+                state: "certified".into(),
+                locked: false,
+                provenance: sem_prov.clone(),
+            },
+        ],
+        rules: vec![
+            OntologyRule {
+                id: "rule.party_kyc".into(),
+                name: "Party KYC Verified".into(),
+                statement: "All commercial parties must pass KYC verification.".into(),
+                namespace: None,
+                scope: "concept".into(),
+                targets: vec!["concept.party".into()],
+                severity: "must".into(),
+                tags: vec!["compliance".into()],
+                state: "certified".into(),
+                locked: false,
+                provenance: sem_prov.clone(),
+            },
+            OntologyRule {
+                id: "rule.supplier_sla".into(),
+                name: "Supplier SLA Guard".into(),
+                statement: "Track vendor SLA compliance on active suppliers.".into(),
+                namespace: None,
+                scope: "concept".into(),
+                targets: vec!["concept.supplier".into()],
+                severity: "guidance".into(),
+                tags: vec!["supply_chain".into()],
+                state: "certified".into(),
+                locked: false,
+                provenance: sem_prov.clone(),
+            },
+        ],
+    };
+    let sem_val = validate_ontology(&sem_ont);
+    assert!(
+        sem_val.ok,
+        "48b: semantic relationship ontology must validate cleanly (errors: {:?})",
+        sem_val.errors
+    );
+    // Validation catches bad scope, dangling fromConceptId/toConceptId, and empty predicate
+    let mut bad_sem_ont = sem_ont.clone();
+    bad_sem_ont.links[0].scope = Some("lakehouse_magic".into());
+    bad_sem_ont.links[0].from_concept_id = Some("concept.ghost_from".into());
+    bad_sem_ont.links[0].to_concept_id = Some("concept.ghost_to".into());
+    bad_sem_ont.links[0].predicate = Some("   ".into());
+    let bad_sem_val = validate_ontology(&bad_sem_ont);
+    assert!(!bad_sem_val.ok, "48b: invalid link semantic fields must fail validation");
+    assert!(bad_sem_val.errors.iter().any(|e| e.contains("Invalid scope")));
+    assert!(bad_sem_val.errors.iter().any(|e| e.contains("fromConceptId")));
+    assert!(bad_sem_val.errors.iter().any(|e| e.contains("toConceptId")));
+    assert!(bad_sem_val.errors.iter().any(|e| e.contains("predicate")));
+
+    // FTS5 indexing (< 2 ms) finds semantic verbs and Ossie YAML exports new link metadata
+    let sem_tmp = tempfile::tempdir().unwrap();
+    let sem_cache = Arc::new(LocalCache::open(&sem_tmp.path().join("sem.db")).unwrap());
+    sem_cache.index_ontology(&sem_ont).unwrap();
+    let t_fts = std::time::Instant::now();
+    let fts_places = sem_cache.search_ontology_fts("places", Some("link"), 5).unwrap();
+    let fts_places_ms = t_fts.elapsed().as_secs_f64() * 1000.0;
+    assert!(fts_places_ms < 2.0, "48b: FTS5 link verb search < 2 ms (got {fts_places_ms:.3} ms)");
+    assert_eq!(fts_places[0]["id"], "link.customer_places_order");
+    let fts_sup = sem_cache.search_ontology_fts("supplied_by", Some("link"), 5).unwrap();
+    assert_eq!(fts_sup[0]["id"], "link.product_supplied_by_supplier");
+
+    let sem_ossie = export_ossie_yaml(&sem_ont);
+    assert!(
+        sem_ossie.contains("predicate: \"places\"")
+            && sem_ossie.contains("inverse_predicate: \"placed_by\"")
+            && sem_ossie.contains("from_concept: \"concept.customer\"")
+            && sem_ossie.contains("to_concept: \"concept.order\"")
+            && sem_ossie.contains("scope: \"intra_model\"")
+            && sem_ossie.contains("join_table_free: true"),
+        "48b: export_ossie_yaml must include semantic link metadata"
+    );
+
+    // 48c. Intra-model active Semantic Model relationships auto-draft (deduped, capped <= 64/model, steward predicates preserved)
+    let mut intra_m1 = ModelSchema {
+        workspace_id: "ws-commerce".into(),
+        workspace_name: "CommerceWS".into(),
+        model_id: "sm-commerce".into(),
+        model_name: "Commerce_SM".into(),
+        refresh_gen: "gen-1".into(),
+        tables: vec![
+            TableMeta { name: "DimCustomer".into(), description: String::new(), is_hidden: false },
+            TableMeta { name: "FactOrders".into(), description: String::new(), is_hidden: false },
+            TableMeta { name: "DimProduct".into(), description: String::new(), is_hidden: false },
+            TableMeta { name: "DimSupplier".into(), description: String::new(), is_hidden: false },
+        ],
+        columns: vec![
+            ColumnMeta { table: "DimCustomer".into(), name: "CustomerId".into(), data_type: "Int64".into(), description: String::new(), is_hidden: false, is_key: true },
+            ColumnMeta { table: "FactOrders".into(), name: "OrderId".into(), data_type: "Int64".into(), description: String::new(), is_hidden: false, is_key: true },
+            ColumnMeta { table: "FactOrders".into(), name: "CustomerId".into(), data_type: "Int64".into(), description: String::new(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "FactOrders".into(), name: "ProductId".into(), data_type: "Int64".into(), description: String::new(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "DimProduct".into(), name: "ProductId".into(), data_type: "Int64".into(), description: String::new(), is_hidden: false, is_key: true },
+            ColumnMeta { table: "DimProduct".into(), name: "SupplierId".into(), data_type: "Int64".into(), description: String::new(), is_hidden: false, is_key: false },
+            ColumnMeta { table: "DimSupplier".into(), name: "SupplierId".into(), data_type: "Int64".into(), description: String::new(), is_hidden: false, is_key: true },
+        ],
+        measures: vec![MeasureMeta {
+            table: "FactOrders".into(),
+            name: "Gross Orders".into(),
+            expression: "SUM(FactOrders[Amount])".into(),
+            format_string: "$#,0".into(),
+            description: "Total gross orders".into(),
+            display_folder: String::new(),
+            is_hidden: false,
+            additive: true,
+        }],
+        relationships: vec![
+            // Active relationships + duplicate + inactive relationship
+            RelationshipMeta {
+                from_table: "FactOrders".into(),
+                from_column: "CustomerId".into(),
+                to_table: "DimCustomer".into(),
+                to_column: "CustomerId".into(),
+                is_active: true,
+                cross_filtering: "OneDirection".into(),
+            },
+            RelationshipMeta {
+                from_table: "FactOrders".into(),
+                from_column: "CustomerId".into(),
+                to_table: "DimCustomer".into(),
+                to_column: "CustomerId".into(),
+                is_active: true,
+                cross_filtering: "OneDirection".into(),
+            },
+            RelationshipMeta {
+                from_table: "FactOrders".into(),
+                from_column: "ProductId".into(),
+                to_table: "DimProduct".into(),
+                to_column: "ProductId".into(),
+                is_active: true,
+                cross_filtering: "OneDirection".into(),
+            },
+            RelationshipMeta {
+                from_table: "DimProduct".into(),
+                from_column: "SupplierId".into(),
+                to_table: "DimSupplier".into(),
+                to_column: "SupplierId".into(),
+                is_active: true,
+                cross_filtering: "OneDirection".into(),
+            },
+            RelationshipMeta {
+                from_table: "FactOrders".into(),
+                from_column: "AltCustomerId".into(),
+                to_table: "DimCustomer".into(),
+                to_column: "CustomerId".into(),
+                is_active: false,
+                cross_filtering: "OneDirection".into(),
+            },
+        ],
+    };
+    let intra_m2 = ModelSchema {
+        workspace_id: "ws-commerce".into(),
+        workspace_name: "CommerceWS".into(),
+        model_id: "sm-crm".into(),
+        model_name: "CRM_SM".into(),
+        refresh_gen: "gen-1".into(),
+        tables: vec![TableMeta { name: "DimCustomer".into(), description: String::new(), is_hidden: false }],
+        columns: vec![ColumnMeta { table: "DimCustomer".into(), name: "CustomerId".into(), data_type: "Int64".into(), description: String::new(), is_hidden: false, is_key: true }],
+        measures: vec![],
+        relationships: vec![],
+    };
+    let (drafted_intra, _) = draft_from_models(&[intra_m1.clone(), intra_m2.clone()], None);
+    let drafted_intra_val = validate_ontology(&drafted_intra);
+    assert!(
+        drafted_intra_val.ok,
+        "48c: auto-drafted intra-model ontology must pass validation (errors: {:?})",
+        drafted_intra_val.errors
+    );
+    let auto_intra_links: Vec<&OntologyLink> = drafted_intra
+        .links
+        .iter()
+        .filter(|l| l.scope.as_deref() == Some("intra_model"))
+        .collect();
+    assert_eq!(
+        auto_intra_links.len(),
+        1,
+        "48c: active FactOrders->DimCustomer auto-drafted once (deduped, inactive skipped); got: {auto_intra_links:?}"
+    );
+    assert!(auto_intra_links[0].join_table_free);
+    assert_eq!(auto_intra_links[0].join_safety, "safe_treatas");
+    assert!(auto_intra_links[0].predicate.is_some());
+    assert_eq!(auto_intra_links[0].to_concept_id.as_deref(), Some("concept.customer"));
+
+    // Cap test: 90 active relationships on a single model cap cleanly at <= 64 intra-model links
+    for i in 0..90 {
+        intra_m1.relationships.push(RelationshipMeta {
+            from_table: format!("FactWide_{i}"),
+            from_column: "CustomerId".into(),
+            to_table: "DimCustomer".into(),
+            to_column: "CustomerId".into(),
+            is_active: true,
+            cross_filtering: "OneDirection".into(),
+        });
+    }
+    let (capped_intra, _) = draft_from_models(&[intra_m1.clone(), intra_m2.clone()], None);
+    let capped_count = capped_intra
+        .links
+        .iter()
+        .filter(|l| l.scope.as_deref() == Some("intra_model") && l.from.model_id == "sm-commerce")
+        .count();
+    assert_eq!(capped_count, 64, "48c: intra-model auto-draft caps cleanly at 64 per model");
+
+    // Re-draft preserves steward predicates and custom steward intra-model links without duplicating edges
+    let (redrafted_sem, _) = draft_from_models(&[intra_m1.clone(), intra_m2.clone()], Some(&sem_ont));
+    assert!(
+        redrafted_sem.links.iter().any(|l| l.id == "link.customer_places_order"
+            && l.predicate.as_deref() == Some("places")
+            && l.from_concept_id.as_deref() == Some("concept.customer")
+            && l.to_concept_id.as_deref() == Some("concept.order")),
+        "48c: re-draft preserves steward semantic relationship verbs and endpoints verbatim"
+    );
+    let order_prod_links: Vec<&OntologyLink> = redrafted_sem
+        .links
+        .iter()
+        .filter(|l| {
+            l.from.model_id == "sm-commerce"
+                && l.from.table == "FactOrders"
+                && l.from.column == "ProductId"
+                && l.to.table == "DimProduct"
+        })
+        .collect();
+    assert_eq!(
+        order_prod_links.len(),
+        1,
+        "48c: preserved steward intra-model edge is never duplicated by auto-draft"
+    );
+    assert_eq!(order_prod_links[0].predicate.as_deref(), Some("contains"));
+
+    // 48d. Multi-hop shortest_path (< 2 ms): Customer --places--> Order --contains--> Product --supplied_by--> Supplier
+    let sp_3hop = shortest_path(&sem_ont, "Customer", "Supplier", 6);
+    assert_eq!(sp_3hop["reachable"], true);
+    assert_eq!(sp_3hop["hops"], 3, "48d: exact 3-hop semantic path (not shortcut through shared model)");
+    let preds: Vec<&str> = sp_3hop["path"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["predicate"].as_str())
+        .collect();
+    assert_eq!(preds, vec!["places", "contains", "supplied_by"]);
+    assert!(
+        sp_3hop["elapsed_ms"].as_f64().unwrap_or(99.0) < 2.0,
+        "48d: 3-hop shortest_path < 2 ms (got: {})",
+        sp_3hop["elapsed_ms"]
+    );
+    // Reverse shortest_path uses inversePredicate cleanly
+    let sp_rev = shortest_path(&sem_ont, "Supplier", "Customer", 6);
+    assert_eq!(sp_rev["reachable"], true);
+    assert_eq!(sp_rev["hops"], 3);
+    let rev_preds: Vec<&str> = sp_rev["path"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["predicate"].as_str())
+        .collect();
+    assert_eq!(rev_preds, vec!["supplies", "contained_in", "placed_by"]);
+    // Disconnected concept (even inside same model!) reports reachable: false cleanly
+    let sp_disc = shortest_path(&sem_ont, "Customer", "OrphanEntity", 6);
+    assert_eq!(sp_disc["reachable"], false, "48d: disconnected graph reports reachable=false");
+    assert!(sp_disc["path"].as_array().unwrap().is_empty());
+
+    // 48e. Multi-hop reachable_neighborhood & impact_graph across links + inheritance + cycles
+    let reach_cust = reachable_neighborhood(&sem_ont, "Customer", 3);
+    assert_eq!(reach_cust["found"], true);
+    let hop1_c: Vec<&str> = reach_cust["hops"]["1"]["concepts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["id"].as_str())
+        .collect();
+    let hop2_c: Vec<&str> = reach_cust["hops"]["2"]["concepts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["id"].as_str())
+        .collect();
+    let hop3_c: Vec<&str> = reach_cust["hops"]["3"]["concepts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["id"].as_str())
+        .collect();
+    assert!(
+        hop1_c.contains(&"concept.order")
+            && hop1_c.contains(&"concept.party")
+            && hop1_c.contains(&"concept.enterprise_customer"),
+        "48e: hop 1 includes linked Order + inheritance parent Party + child EnterpriseCustomer (got: {hop1_c:?})"
+    );
+    assert!(hop2_c.contains(&"concept.product"), "48e: hop 2 reaches Product (got: {hop2_c:?})");
+    assert!(hop3_c.contains(&"concept.supplier"), "48e: hop 3 reaches Supplier (got: {hop3_c:?})");
+    assert!(
+        !reach_cust["concepts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "concept.orphan"),
+        "48e: disconnected OrphanEntity never leaks through shared model binding"
+    );
+
+    let imp_party = impact_graph(&sem_ont, "Party", 5);
+    let imp_concepts: Vec<&str> = imp_party["concepts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let imp_rules: Vec<&str> = imp_party["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        imp_concepts.contains(&"concept.customer")
+            && imp_concepts.contains(&"concept.enterprise_customer")
+            && imp_concepts.contains(&"concept.order")
+            && imp_concepts.contains(&"concept.product")
+            && imp_concepts.contains(&"concept.supplier"),
+        "48e: impact_graph cascades across inheritance AND semantic links (got: {imp_concepts:?})"
+    );
+    assert!(
+        imp_party["metrics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "metric.gross_orders")
+            && imp_rules.contains(&"rule.party_kyc")
+            && imp_rules.contains(&"rule.supplier_sla"),
+        "48e: impact_graph captures downstream metrics and governing rules"
+    );
+
+    // Cyclic graph terminates cleanly with zero infinite loops
+    let mut cyclic_ont = sem_ont.clone();
+    cyclic_ont.links.push(OntologyLink {
+        id: "link.supplier_rebates_customer".into(),
+        concept_id: "concept.supplier".into(),
+        namespace: None,
+        predicate: Some("rebates".into()),
+        inverse_predicate: Some("rebated_by".into()),
+        from_concept_id: Some("concept.supplier".into()),
+        to_concept_id: Some("concept.customer".into()),
+        scope: Some("intra_model".into()),
+        join_table_free: true,
+        description: "Cyclic rebate back-edge".into(),
+        from: ColumnRef {
+            model_id: "sm-commerce".into(),
+            table: "DimSupplier".into(),
+            column: "SupplierId".into(),
+        },
+        to: ColumnRef {
+            model_id: "sm-commerce".into(),
+            table: "DimCustomer".into(),
+            column: "CustomerId".into(),
+        },
+        cardinality: "M:N".into(),
+        join_safety: "steward_only".into(),
+        xref: None,
+        grain_rule: None,
+        verification: sem_verif.clone(),
+        state: "certified".into(),
+        locked: false,
+        provenance: sem_prov.clone(),
+    });
+    let cyc_reach = reachable_neighborhood(&cyclic_ont, "Customer", 6);
+    let cyc_imp = impact_graph(&cyclic_ont, "Customer", 6);
+    assert_eq!(cyc_reach["found"], true);
+    assert_eq!(cyc_imp["found"], true);
+
+    // 48f. Speed bar: 1,000-node / 3,000-edge synthetic ontology graph shortest_path + 3-hop reachability < 5 ms!
+    let mut synth_concepts = Vec::with_capacity(1000);
+    for i in 0..1000usize {
+        synth_concepts.push(OntologyConcept {
+            id: format!("concept.n{i}"),
+            name: format!("Node{i}"),
+            description: String::new(),
+            synonyms: vec![],
+            namespace: None,
+            extends: None,
+            keyless: true,
+            key_type: String::new(),
+            properties: vec![],
+            shared_property_refs: vec![],
+            bindings: vec![],
+            state: "auto".into(),
+            locked: false,
+            provenance: sem_prov.clone(),
+        });
+    }
+    let mut synth_links = Vec::with_capacity(3000);
+    for i in 0..1000usize {
+        for step in [1usize, 7usize, 31usize] {
+            let j = (i + step) % 1000;
+            synth_links.push(OntologyLink {
+                id: format!("link.s.{i}.{j}"),
+                concept_id: format!("concept.n{i}"),
+                namespace: None,
+                predicate: Some("connects".into()),
+                inverse_predicate: Some("connected_from".into()),
+                from_concept_id: Some(format!("concept.n{i}")),
+                to_concept_id: Some(format!("concept.n{j}")),
+                scope: Some("intra_model".into()),
+                join_table_free: true,
+                description: String::new(),
+                from: ColumnRef {
+                    model_id: "sm-commerce".into(),
+                    table: format!("T{i}"),
+                    column: "Id".into(),
+                },
+                to: ColumnRef {
+                    model_id: "sm-commerce".into(),
+                    table: format!("T{j}"),
+                    column: "Id".into(),
+                },
+                cardinality: "1:N".into(),
+                join_safety: "safe_treatas".into(),
+                xref: None,
+                grain_rule: None,
+                verification: sem_verif.clone(),
+                state: "auto".into(),
+                locked: false,
+                provenance: sem_prov.clone(),
+            });
+        }
+    }
+    let synth_ont = VirtualOntology {
+        schema_version: "1.0".into(),
+        version: "v1.7.0-bench".into(),
+        generated_at: "2026-12-28T09:00:00Z".into(),
+        sha256: None,
+        namespaces: vec![],
+        shared_properties: vec![],
+        models: sem_ont.models.clone(),
+        concepts: synth_concepts,
+        metrics: vec![],
+        links: synth_links,
+        rules: vec![],
+    };
+    let t_bench = std::time::Instant::now();
+    let synth_graph = OntologyGraph::build(&synth_ont);
+    let synth_sp = synth_graph.shortest_path(&synth_ont, "concept.n0", "concept.n100", 16);
+    let synth_reach = synth_graph.reachable_neighborhood(&synth_ont, "concept.n0", 3);
+    let bench_ms = t_bench.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(synth_sp["reachable"], true);
+    assert!(synth_reach["reachable_count"].as_u64().unwrap_or(0) > 20);
+    assert!(
+        bench_ms < 5.0,
+        "48f: 1,000-node / 3,000-edge graph build + shortest_path + 3-hop reachability must be < 5 ms (got: {bench_ms:.3} ms)"
+    );
+
+    // 48g. MCP tools/call & HTTP sidecar /v1/ontology/lineage with `target` and `max_hops`
+    let sem_ont_path = sem_tmp.path().join("sem-ont.v1.json");
+    std::fs::write(&sem_ont_path, serde_json::to_string_pretty(&sem_ont).unwrap()).unwrap();
+    let sem_http = FabricClient::build_http_client().unwrap();
+    let sem_client = FabricClient::with_bases(
+        sem_http.clone(),
+        AuthProvider::with_static_token(sem_http.clone(), "tok-sem", "user-sem"),
+        "http://127.0.0.1:9/v1",
+        "http://127.0.0.1:9/v1.0/myorg",
+    );
+    let sem_eng = RouterEngine::new(sem_client, sem_cache.clone(), None).with_ontology_source(
+        Some(OntologySource::LocalFile(sem_ont_path.clone())),
+    );
+
+    // MCP tools/call
+    let mcp_lin_graph = handle_rpc(
+        &sem_eng,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 480,
+            "method": "tools/call",
+            "params": {
+                "name": "ontology_lineage",
+                "arguments": {
+                    "id_or_name": "Customer",
+                    "target": "Supplier",
+                    "max_hops": 4
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let mcp_lin_body: Value = serde_json::from_str(
+        mcp_lin_graph["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mcp_lin_body["found"], true);
+    assert_eq!(mcp_lin_body["shortest_path"]["reachable"], true);
+    assert_eq!(mcp_lin_body["shortest_path"]["hops"], 3);
+    assert!(mcp_lin_body["graph"]["reachable_count"].as_u64().unwrap_or(0) >= 4);
+    assert!(
+        mcp_lin_body["elapsed_ms"].as_f64().unwrap_or(99.0) < 2.0,
+        "48g: MCP ontology_lineage with graph traversal < 2 ms (got: {})",
+        mcp_lin_body["elapsed_ms"]
+    );
+
+    // HTTP sidecar /v1/ontology/lineage
+    let sem_sidecar_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sem_sidecar_addr = sem_sidecar_listener.local_addr().unwrap();
+    let sem_sidecar_srv = tokio::spawn(async move {
+        axum::serve(
+            sem_sidecar_listener,
+            open_fabric_ontology::http::build_router(sem_eng),
+        )
+        .await
+        .unwrap();
+    });
+    let http_lin_resp: Value = sem_http
+        .post(format!("http://{sem_sidecar_addr}/v1/ontology/lineage"))
+        .json(&json!({
+            "id_or_name": "Customer",
+            "target": "Supplier",
+            "max_hops": 4
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(http_lin_resp["found"], true);
+    assert_eq!(http_lin_resp["shortest_path"]["reachable"], true);
+    assert_eq!(http_lin_resp["shortest_path"]["hops"], 3);
+    assert!(
+        http_lin_resp["graph"]["impact"]["concepts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "concept.supplier"),
+        "48g: HTTP /v1/ontology/lineage includes multi-hop impact summary"
+    );
+    sem_sidecar_srv.abort();
 }
