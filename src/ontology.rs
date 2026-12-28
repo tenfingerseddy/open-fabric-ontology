@@ -201,6 +201,24 @@ pub struct OntologyLink {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OntologyRule {
+    pub id: String,
+    pub name: String,
+    pub statement: String,
+    pub scope: String, // global | model | concept | metric | link
+    #[serde(default)]
+    pub targets: Vec<String>,
+    pub severity: String, // info | guidance | must
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    pub state: String, // auto | certified | conflicted
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
+    pub provenance: Provenance,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VirtualOntology {
     pub schema_version: String,
     pub version: String,
@@ -211,6 +229,8 @@ pub struct VirtualOntology {
     pub concepts: Vec<OntologyConcept>,
     pub metrics: Vec<OntologyMetric>,
     pub links: Vec<OntologyLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<OntologyRule>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -805,6 +825,23 @@ pub fn draft_from_models(
         });
     }
 
+    // Preserve steward-authored, certified, and locked business rules across re-drafts
+    let rules_out: Vec<OntologyRule> = existing
+        .map(|e| {
+            e.rules
+                .iter()
+                .filter(|r| {
+                    r.state == "certified"
+                        || r.locked
+                        || r.provenance.source == "steward"
+                        || r.provenance.source == "semanticus"
+                        || r.provenance.source == "local_ai_confirmed"
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut ont = VirtualOntology {
         schema_version: "1.0".into(),
         version: format!("v1-{}", chrono::Utc::now().format("%Y%m%d%H%M%S")),
@@ -814,6 +851,7 @@ pub fn draft_from_models(
         concepts: concepts_out,
         metrics: metrics_out,
         links: links_out,
+        rules: rules_out,
     };
     let digest = sha256_hex(&serde_json::to_string(&ont).unwrap_or_default());
     ont.sha256 = Some(digest);
@@ -877,11 +915,40 @@ pub fn export_ossie_yaml(ont: &VirtualOntology) -> String {
         y.push_str(&format!("    to: \"{}.{}.{}\"\n", l.to.model_id, l.to.table, l.to.column));
         y.push_str(&format!("    join_safety: {}\n", yaml_str(&l.join_safety)));
     }
+    if !ont.rules.is_empty() {
+        y.push_str("rules:\n");
+        for r in &ont.rules {
+            y.push_str(&format!("  - id: {}\n", yaml_str(&r.id)));
+            y.push_str(&format!("    name: {}\n", yaml_str(&r.name)));
+            y.push_str(&format!("    scope: {}\n", yaml_str(&r.scope)));
+            y.push_str(&format!("    severity: {}\n", yaml_str(&r.severity)));
+            y.push_str(&format!("    state: {}\n", yaml_str(&r.state)));
+            y.push_str(&format!("    statement: {}\n", yaml_str(&r.statement)));
+            if !r.targets.is_empty() {
+                y.push_str("    targets:\n");
+                for t in &r.targets {
+                    y.push_str(&format!("      - {}\n", yaml_str(t)));
+                }
+            }
+            if !r.tags.is_empty() {
+                y.push_str("    tags:\n");
+                for tag in &r.tags {
+                    y.push_str(&format!("      - {}\n", yaml_str(tag)));
+                }
+            }
+        }
+    }
     y
 }
 
 fn yaml_str(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    format!(
+        "\"{}\"",
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+    )
 }
 
 /// Strip DAX-style brackets (`[Sales Amount]`) or table qualification (`'Key Measures'[Sales Amount]`,
@@ -903,6 +970,385 @@ fn normalize_lookup_term(raw: &str) -> String {
         }
     }
     trimmed.to_lowercase()
+}
+
+fn rule_severity_rank(sev: &str) -> u8 {
+    match sev {
+        "must" => 0,
+        "guidance" => 1,
+        "info" => 2,
+        _ => 3,
+    }
+}
+
+fn rule_state_rank(state: &str) -> u8 {
+    match state {
+        "certified" => 0,
+        "auto" => 1,
+        "conflicted" => 2,
+        _ => 3,
+    }
+}
+
+fn sort_matched_rules(rules: &mut Vec<&OntologyRule>) {
+    rules.sort_by(|a, b| {
+        rule_severity_rank(&a.severity)
+            .cmp(&rule_severity_rank(&b.severity))
+            .then_with(|| rule_state_rank(&a.state).cmp(&rule_state_rank(&b.state)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+/// Compact inline representation of an applicable business rule for live `query`, `explain`,
+/// and `ontology_resolve` payloads (`{id, name, severity, statement}`).
+pub fn compact_rule_json(r: &OntologyRule) -> Value {
+    json!({
+        "id": r.id,
+        "name": r.name,
+        "severity": r.severity,
+        "statement": r.statement,
+    })
+}
+
+/// Parse a column reference (`'Table'[Col]`, `Table[Col]`, `Table.Col`, or bare `Col`)
+/// into `(optional_table_lower, col_lower)`.
+fn parse_col_ref(raw: &str) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    if let Some(open) = trimmed.rfind('[') {
+        if trimmed.ends_with(']') && open + 1 < trimmed.len() - 1 {
+            let col = trimmed[open + 1..trimmed.len() - 1].trim().to_lowercase();
+            let tbl_raw = trimmed[..open].trim();
+            if tbl_raw.is_empty() {
+                return (None, col);
+            }
+            let tbl = tbl_raw
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .map(|s| s.replace("''", "'"))
+                .unwrap_or_else(|| tbl_raw.to_string())
+                .trim()
+                .to_lowercase();
+            return (Some(tbl), col);
+        }
+    }
+    if let Some((t, c)) = trimmed.split_once('.') {
+        let tl = t.trim().trim_matches('\'').to_lowercase();
+        let cl = c.trim().to_lowercase();
+        if !tl.is_empty() && !cl.is_empty() {
+            return (Some(tl), cl);
+        }
+    }
+    (None, trimmed.to_lowercase())
+}
+
+/// Return all applicable business rules for a live query or explain call, ordered
+/// strictly `must -> guidance -> info` (then `certified -> auto -> conflicted`, then `id`).
+/// Matches `global` rules, `model` rules for `(model_id, model_name)`, `metric` rules targeting
+/// any queried metric ID/name/synonym/measure, `concept` rules targeting any queried concept
+/// or table/column ref, and `link` rules touching a queried linked column on this model.
+pub fn matching_rules_for_query<'a>(
+    ont: &'a VirtualOntology,
+    model_id: &str,
+    model_name: &str,
+    measure_names: &[String],
+    columns: &[String],
+) -> Vec<&'a OntologyRule> {
+    if ont.rules.is_empty() {
+        return Vec::new();
+    }
+    let mid_l = model_id.trim().to_lowercase();
+    let mname_l = model_name.trim().to_lowercase();
+
+    let queried_measures: HashSet<String> = measure_names
+        .iter()
+        .map(|m| normalize_lookup_term(m))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut matched_metric_keys: HashSet<String> = queried_measures.clone();
+    if !queried_measures.is_empty() {
+        for m in &ont.metrics {
+            let bound_to_model = mid_l.is_empty()
+                || m.bindings.is_empty()
+                || m.bindings.iter().any(|b| b.model_id.to_lowercase() == mid_l)
+                || m.owner_model_id
+                    .as_deref()
+                    .map(|o| o.to_lowercase() == mid_l)
+                    .unwrap_or(false);
+            let hit_binding = m.bindings.iter().any(|b| {
+                (mid_l.is_empty() || b.model_id.to_lowercase() == mid_l)
+                    && queried_measures.contains(&b.measure.to_lowercase())
+            });
+            let hit_name = bound_to_model
+                && (queried_measures.contains(&m.name.to_lowercase())
+                    || queried_measures.contains(&m.id.to_lowercase())
+                    || m.synonyms
+                        .iter()
+                        .any(|s| queried_measures.contains(&s.to_lowercase())));
+            if hit_binding || hit_name {
+                matched_metric_keys.insert(m.id.to_lowercase());
+                matched_metric_keys.insert(m.name.to_lowercase());
+                for s in &m.synonyms {
+                    matched_metric_keys.insert(s.to_lowercase());
+                }
+                for b in &m.bindings {
+                    if mid_l.is_empty() || b.model_id.to_lowercase() == mid_l {
+                        matched_metric_keys.insert(b.measure.to_lowercase());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut queried_col_pairs: HashSet<(String, String)> = HashSet::new();
+    let mut queried_tables: HashSet<String> = HashSet::new();
+    let mut queried_bare_cols: HashSet<String> = HashSet::new();
+    for c in columns {
+        let (tbl_opt, col_l) = parse_col_ref(c);
+        if !col_l.is_empty() {
+            queried_bare_cols.insert(col_l.clone());
+            if let Some(tbl_l) = tbl_opt {
+                queried_tables.insert(tbl_l.clone());
+                queried_col_pairs.insert((tbl_l, col_l));
+            }
+        }
+    }
+
+    let mut matched_concept_keys: HashSet<String> = HashSet::new();
+    if !queried_bare_cols.is_empty() || !queried_tables.is_empty() {
+        for c in &ont.concepts {
+            let cname_l = c.name.to_lowercase();
+            let hit_name_or_syn = queried_tables.contains(&cname_l)
+                || queried_bare_cols.contains(&cname_l)
+                || c.synonyms.iter().any(|s| {
+                    let sl = s.to_lowercase();
+                    queried_tables.contains(&sl) || queried_bare_cols.contains(&sl)
+                });
+            let hit_binding = c.bindings.iter().any(|b| {
+                if !mid_l.is_empty() && b.model_id.to_lowercase() != mid_l {
+                    return false;
+                }
+                let bt = b.table.to_lowercase();
+                let bk = b.key_column.to_lowercase();
+                let bl = b.label_column.as_deref().map(str::to_lowercase);
+                let bp = b.parent_column.as_deref().map(str::to_lowercase);
+                let col_hit = queried_col_pairs.contains(&(bt.clone(), bk.clone()))
+                    || queried_bare_cols.contains(&bk)
+                    || bl
+                        .as_deref()
+                        .map(|x| {
+                            queried_col_pairs.contains(&(bt.clone(), x.to_string()))
+                                || queried_bare_cols.contains(x)
+                        })
+                        .unwrap_or(false)
+                    || bp
+                        .as_deref()
+                        .map(|x| {
+                            queried_col_pairs.contains(&(bt.clone(), x.to_string()))
+                                || queried_bare_cols.contains(x)
+                        })
+                        .unwrap_or(false);
+                let dim_table_hit = queried_tables.contains(&bt)
+                    && (bt == cname_l || bt.ends_with(&cname_l) || bt.starts_with("dim"));
+                col_hit || dim_table_hit
+            });
+            if hit_name_or_syn || hit_binding {
+                matched_concept_keys.insert(c.id.to_lowercase());
+                matched_concept_keys.insert(cname_l);
+                for s in &c.synonyms {
+                    matched_concept_keys.insert(s.to_lowercase());
+                }
+            }
+        }
+    }
+
+    let mut matched_link_ids: HashSet<String> = HashSet::new();
+    if !queried_bare_cols.is_empty() {
+        for l in &ont.links {
+            let side_matches = |cr: &ColumnRef| -> bool {
+                if !mid_l.is_empty() && cr.model_id.to_lowercase() != mid_l {
+                    return false;
+                }
+                let tl = cr.table.to_lowercase();
+                let cl = cr.column.to_lowercase();
+                queried_col_pairs.contains(&(tl, cl.clone())) || queried_bare_cols.contains(&cl)
+            };
+            if side_matches(&l.from) || side_matches(&l.to) {
+                matched_link_ids.insert(l.id.to_lowercase());
+            }
+        }
+    }
+
+    let mut out: Vec<&OntologyRule> = Vec::new();
+    for r in &ont.rules {
+        let matches = match r.scope.as_str() {
+            "global" => true,
+            "model" => r.targets.iter().any(|t| {
+                let tl = t.trim().to_lowercase();
+                (!mid_l.is_empty() && tl == mid_l) || (!mname_l.is_empty() && tl == mname_l)
+            }),
+            "metric" => r.targets.iter().any(|t| {
+                let tl = t.trim().to_lowercase();
+                matched_metric_keys.contains(&tl)
+                    || matched_metric_keys.contains(&normalize_lookup_term(t))
+            }),
+            "concept" => r.targets.iter().any(|t| {
+                let tl = t.trim().to_lowercase();
+                if matched_concept_keys.contains(&tl) {
+                    return true;
+                }
+                let (tt_opt, tc) = parse_col_ref(t);
+                if let Some(tt) = tt_opt {
+                    queried_col_pairs.contains(&(tt, tc))
+                } else {
+                    queried_bare_cols.contains(&tc) || queried_tables.contains(&tc)
+                }
+            }),
+            "link" => r
+                .targets
+                .iter()
+                .any(|t| matched_link_ids.contains(&t.trim().to_lowercase())),
+            _ => false,
+        };
+        if matches {
+            out.push(r);
+        }
+    }
+    sort_matched_rules(&mut out);
+    out
+}
+
+fn matching_rules_for_metric<'a>(ont: &'a VirtualOntology, m: &OntologyMetric) -> Vec<&'a OntologyRule> {
+    if ont.rules.is_empty() {
+        return Vec::new();
+    }
+    let mut model_keys: HashSet<String> = HashSet::new();
+    if let Some(oid) = &m.owner_model_id {
+        model_keys.insert(oid.to_lowercase());
+    }
+    for b in &m.bindings {
+        model_keys.insert(b.model_id.to_lowercase());
+    }
+    for om in &ont.models {
+        if model_keys.contains(&om.model_id.to_lowercase()) {
+            model_keys.insert(om.name.to_lowercase());
+        }
+    }
+    let mut metric_keys: HashSet<String> = HashSet::new();
+    metric_keys.insert(m.id.to_lowercase());
+    metric_keys.insert(m.name.to_lowercase());
+    for s in &m.synonyms {
+        metric_keys.insert(s.to_lowercase());
+    }
+    for b in &m.bindings {
+        metric_keys.insert(b.measure.to_lowercase());
+    }
+    let mut out: Vec<&OntologyRule> = ont
+        .rules
+        .iter()
+        .filter(|r| match r.scope.as_str() {
+            "global" => true,
+            "model" => r.targets.iter().any(|t| model_keys.contains(&t.trim().to_lowercase())),
+            "metric" => r.targets.iter().any(|t| {
+                let tl = t.trim().to_lowercase();
+                metric_keys.contains(&tl) || metric_keys.contains(&normalize_lookup_term(t))
+            }),
+            _ => false,
+        })
+        .collect();
+    sort_matched_rules(&mut out);
+    out
+}
+
+fn matching_rules_for_concept<'a>(ont: &'a VirtualOntology, c: &OntologyConcept) -> Vec<&'a OntologyRule> {
+    if ont.rules.is_empty() {
+        return Vec::new();
+    }
+    let mut model_keys: HashSet<String> = HashSet::new();
+    let mut col_pairs: HashSet<(String, String)> = HashSet::new();
+    let mut tables: HashSet<String> = HashSet::new();
+    let mut bare_cols: HashSet<String> = HashSet::new();
+    for b in &c.bindings {
+        model_keys.insert(b.model_id.to_lowercase());
+        let tl = b.table.to_lowercase();
+        let kl = b.key_column.to_lowercase();
+        tables.insert(tl.clone());
+        bare_cols.insert(kl.clone());
+        col_pairs.insert((tl.clone(), kl));
+        if let Some(lc) = &b.label_column {
+            let ll = lc.to_lowercase();
+            bare_cols.insert(ll.clone());
+            col_pairs.insert((tl.clone(), ll));
+        }
+        if let Some(pc) = &b.parent_column {
+            let pl = pc.to_lowercase();
+            bare_cols.insert(pl.clone());
+            col_pairs.insert((tl, pl));
+        }
+    }
+    for om in &ont.models {
+        if model_keys.contains(&om.model_id.to_lowercase()) {
+            model_keys.insert(om.name.to_lowercase());
+        }
+    }
+    let mut concept_keys: HashSet<String> = HashSet::new();
+    concept_keys.insert(c.id.to_lowercase());
+    concept_keys.insert(c.name.to_lowercase());
+    for s in &c.synonyms {
+        concept_keys.insert(s.to_lowercase());
+    }
+    let link_ids: HashSet<String> = ont
+        .links
+        .iter()
+        .filter(|l| l.concept_id == c.id)
+        .map(|l| l.id.to_lowercase())
+        .collect();
+    let mut out: Vec<&OntologyRule> = ont
+        .rules
+        .iter()
+        .filter(|r| match r.scope.as_str() {
+            "global" => true,
+            "model" => r.targets.iter().any(|t| model_keys.contains(&t.trim().to_lowercase())),
+            "concept" => r.targets.iter().any(|t| {
+                let tl = t.trim().to_lowercase();
+                if concept_keys.contains(&tl) {
+                    return true;
+                }
+                let (tt_opt, tc) = parse_col_ref(t);
+                if let Some(tt) = tt_opt {
+                    col_pairs.contains(&(tt, tc))
+                } else {
+                    bare_cols.contains(&tc) || tables.contains(&tc)
+                }
+            }),
+            "link" => r.targets.iter().any(|t| link_ids.contains(&t.trim().to_lowercase())),
+            _ => false,
+        })
+        .collect();
+    sort_matched_rules(&mut out);
+    out
+}
+
+fn matching_rules_for_model<'a>(ont: &'a VirtualOntology, om: &OntologyModel) -> Vec<&'a OntologyRule> {
+    if ont.rules.is_empty() {
+        return Vec::new();
+    }
+    let mid_l = om.model_id.to_lowercase();
+    let mname_l = om.name.to_lowercase();
+    let mut out: Vec<&OntologyRule> = ont
+        .rules
+        .iter()
+        .filter(|r| match r.scope.as_str() {
+            "global" => true,
+            "model" => r.targets.iter().any(|t| {
+                let tl = t.trim().to_lowercase();
+                tl == mid_l || tl == mname_l
+            }),
+            _ => false,
+        })
+        .collect();
+    sort_matched_rules(&mut out);
+    out
 }
 
 /// Deterministic resolve of a business term/synonym against the Virtual Ontology.
@@ -1019,15 +1465,42 @@ pub fn resolve_term(ont: &VirtualOntology, term: &str, kind_filter: Option<&str>
     let resolved = matches.first().map(|(_, v)| v.clone());
     let alternatives: Vec<Value> = matches.into_iter().skip(1).take(5).map(|(_, v)| v).collect();
 
-    json!({
+    let mut out = json!({
         "term": term,
         "resolved": resolved,
         "ambiguous": ambiguous,
         "alternatives": alternatives,
-    })
+    });
+
+    if !ont.rules.is_empty() {
+        if let Some(res_obj) = out["resolved"].as_object() {
+            let r_kind = res_obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            let r_id = res_obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let matched_rules = match r_kind {
+                "metric" => ont
+                    .metrics
+                    .iter()
+                    .find(|m| m.id == r_id)
+                    .map(|m| matching_rules_for_metric(ont, m))
+                    .unwrap_or_default(),
+                "concept" => ont
+                    .concepts
+                    .iter()
+                    .find(|c| c.id == r_id)
+                    .map(|c| matching_rules_for_concept(ont, c))
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            if !matched_rules.is_empty() {
+                out["rules"] = json!(matched_rules.into_iter().map(compact_rule_json).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    out
 }
 
-/// Return full provenance, bindings, verified cross-model links, and hashes for any ontology object.
+/// Return full provenance, bindings, verified cross-model links, matching rules, and hashes for any ontology object.
 pub fn get_lineage(ont: &VirtualOntology, id_or_name: &str) -> Value {
     let q = normalize_lookup_term(id_or_name);
     if q.is_empty() {
@@ -1048,12 +1521,17 @@ pub fn get_lineage(ont: &VirtualOntology, id_or_name: &str) -> Value {
             .iter()
             .filter(|l| model_ids.contains(l.from.model_id.as_str()) || model_ids.contains(l.to.model_id.as_str()))
             .collect();
-        return json!({
+        let rel_rules = matching_rules_for_metric(ont, m);
+        let mut out = json!({
             "found": true,
             "kind": "metric",
             "object": m,
             "relatedLinks": rel_links,
         });
+        if !rel_rules.is_empty() {
+            out["rules"] = json!(rel_rules);
+        }
+        return out;
     }
     if let Some(c) = ont
         .concepts
@@ -1065,11 +1543,50 @@ pub fn get_lineage(ont: &VirtualOntology, id_or_name: &str) -> Value {
         })
     {
         let rel_links: Vec<&OntologyLink> = ont.links.iter().filter(|l| l.concept_id == c.id).collect();
-        return json!({
+        let rel_rules = matching_rules_for_concept(ont, c);
+        let mut out = json!({
             "found": true,
             "kind": "concept",
             "object": c,
             "relatedLinks": rel_links,
+        });
+        if !rel_rules.is_empty() {
+            out["rules"] = json!(rel_rules);
+        }
+        return out;
+    }
+    if let Some(om) = ont
+        .models
+        .iter()
+        .find(|m| m.model_id.to_lowercase() == q || m.name.to_lowercase() == q)
+    {
+        let rel_links: Vec<&OntologyLink> = ont
+            .links
+            .iter()
+            .filter(|l| l.from.model_id == om.model_id || l.to.model_id == om.model_id)
+            .collect();
+        let rel_rules = matching_rules_for_model(ont, om);
+        let mut out = json!({
+            "found": true,
+            "kind": "model",
+            "object": om,
+            "relatedLinks": rel_links,
+        });
+        if !rel_rules.is_empty() {
+            out["rules"] = json!(rel_rules);
+        }
+        return out;
+    }
+    if let Some(r) = ont
+        .rules
+        .iter()
+        .find(|r| r.id.to_lowercase() == q || r.name.to_lowercase() == q)
+    {
+        return json!({
+            "found": true,
+            "kind": "rule",
+            "object": r,
+            "relatedLinks": [],
         });
     }
     json!({ "found": false, "query": id_or_name })
@@ -1083,17 +1600,22 @@ pub struct OntologyValidationReport {
     pub concepts: usize,
     pub metrics: usize,
     pub links: usize,
+    pub rules: usize,
     pub certified_models: usize,
     pub certified_concepts: usize,
     pub certified_metrics: usize,
     pub certified_links: usize,
+    pub certified_rules: usize,
     pub errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Deterministic structural & enum validation for an Open Fabric Ontology v1 snapshot.
 /// Checks schemaVersion, duplicate IDs, dangling model/concept references, valid enums, and SHA-256 format.
 pub fn validate_ontology(ont: &VirtualOntology) -> OntologyValidationReport {
     let mut errors = Vec::new();
+    let mut warnings = Vec::new();
     if ont.schema_version != "1.0" {
         errors.push(format!(
             "Unsupported schemaVersion '{}' (expected '1.0')",
@@ -1207,6 +1729,77 @@ pub fn validate_ontology(ont: &VirtualOntology) -> OntologyValidationReport {
         }
     }
 
+    let model_names_ci: HashSet<String> = ont.models.iter().map(|m| m.name.to_lowercase()).collect();
+    let model_ids_ci: HashSet<String> = ont.models.iter().map(|m| m.model_id.to_lowercase()).collect();
+    let mut rule_ids: HashSet<&str> = HashSet::new();
+    for r in &ont.rules {
+        if r.id.trim().is_empty() {
+            errors.push("Rule id must not be empty".to_string());
+        } else if !rule_ids.insert(r.id.as_str()) {
+            errors.push(format!("Duplicate rule id '{}'", r.id));
+        }
+        if r.name.trim().is_empty() {
+            errors.push(format!("Rule '{}' name must not be empty", r.id));
+        }
+        if r.statement.trim().is_empty() {
+            errors.push(format!("Rule '{}' statement must not be empty", r.id));
+        }
+        if !matches!(
+            r.scope.as_str(),
+            "global" | "model" | "concept" | "metric" | "link"
+        ) {
+            errors.push(format!("Invalid scope '{}' on rule '{}'", r.scope, r.id));
+        }
+        if !matches!(r.severity.as_str(), "info" | "guidance" | "must") {
+            errors.push(format!("Invalid severity '{}' on rule '{}'", r.severity, r.id));
+        }
+        if !matches!(r.state.as_str(), "auto" | "certified" | "conflicted") {
+            errors.push(format!("Invalid state '{}' on rule '{}'", r.state, r.id));
+        }
+        if r.scope != "global" && r.targets.is_empty() {
+            warnings.push(format!(
+                "Rule '{}' has scope '{}' with empty targets; it will not match any specific object",
+                r.id, r.scope
+            ));
+        }
+        for t in &r.targets {
+            let trimmed = t.trim();
+            if trimmed.is_empty() {
+                errors.push(format!("Rule '{}' contains an empty target", r.id));
+                continue;
+            }
+            if trimmed.starts_with("metric.") && !metric_ids.contains(trimmed) {
+                errors.push(format!(
+                    "Rule '{}' references unknown metric target '{}'",
+                    r.id, trimmed
+                ));
+            } else if trimmed.starts_with("concept.") && !concept_ids.contains(trimmed) {
+                errors.push(format!(
+                    "Rule '{}' references unknown concept target '{}'",
+                    r.id, trimmed
+                ));
+            } else if trimmed.starts_with("link.") && !link_ids.contains(trimmed) {
+                errors.push(format!(
+                    "Rule '{}' references unknown link target '{}'",
+                    r.id, trimmed
+                ));
+            } else if r.scope == "model" {
+                let tl = trimmed.to_lowercase();
+                if !model_ids_ci.contains(&tl) && !model_names_ci.contains(&tl) {
+                    errors.push(format!(
+                        "Rule '{}' (scope 'model') references unknown model target '{}'",
+                        r.id, trimmed
+                    ));
+                }
+            } else if r.scope == "link" && !link_ids.contains(trimmed) {
+                errors.push(format!(
+                    "Rule '{}' (scope 'link') references unknown link target '{}'",
+                    r.id, trimmed
+                ));
+            }
+        }
+    }
+
     OntologyValidationReport {
         ok: errors.is_empty(),
         version: ont.version.clone(),
@@ -1214,11 +1807,14 @@ pub fn validate_ontology(ont: &VirtualOntology) -> OntologyValidationReport {
         concepts: ont.concepts.len(),
         metrics: ont.metrics.len(),
         links: ont.links.len(),
+        rules: ont.rules.len(),
         certified_models: ont.models.iter().filter(|m| m.status == "certified").count(),
         certified_concepts: ont.concepts.iter().filter(|c| c.state == "certified").count(),
         certified_metrics: ont.metrics.iter().filter(|m| m.state == "certified").count(),
         certified_links: ont.links.iter().filter(|l| l.state == "certified").count(),
+        certified_rules: ont.rules.iter().filter(|r| r.state == "certified").count(),
         errors,
+        warnings,
     }
 }
 
@@ -1341,6 +1937,75 @@ pub fn diff_ontologies(old: &VirtualOntology, new: &VirtualOntology) -> Value {
         }
     }
 
+    let old_rules: HashMap<&str, &OntologyRule> = old.rules.iter().map(|r| (r.id.as_str(), r)).collect();
+    let new_rules: HashMap<&str, &OntologyRule> = new.rules.iter().map(|r| (r.id.as_str(), r)).collect();
+    let mut rules_added = Vec::new();
+    let mut rules_removed = Vec::new();
+    let mut rules_changed = Vec::new();
+    for (id, nr) in &new_rules {
+        if let Some(or) = old_rules.get(id) {
+            let mut diffs = Vec::new();
+            if or.name != nr.name {
+                diffs.push(format!("name: {} -> {}", or.name, nr.name));
+            }
+            if or.statement != nr.statement {
+                diffs.push("statement changed".to_string());
+            }
+            if or.scope != nr.scope {
+                diffs.push(format!("scope: {} -> {}", or.scope, nr.scope));
+            }
+            if or.targets != nr.targets {
+                diffs.push(format!("targets: {:?} -> {:?}", or.targets, nr.targets));
+            }
+            if or.severity != nr.severity {
+                diffs.push(format!("severity: {} -> {}", or.severity, nr.severity));
+            }
+            if or.tags != nr.tags {
+                diffs.push(format!("tags: {:?} -> {:?}", or.tags, nr.tags));
+            }
+            if or.state != nr.state {
+                diffs.push(format!("state: {} -> {}", or.state, nr.state));
+            }
+            if !diffs.is_empty() {
+                rules_changed.push(json!({ "id": id, "name": nr.name, "changes": diffs }));
+                if or.state == "certified" && nr.state != "certified" {
+                    breaking_changes.push(format!(
+                        "Certified rule '{}' ({}) changed state to '{}'",
+                        or.name, id, nr.state
+                    ));
+                }
+                if or.state == "certified" && or.severity == "must" && nr.severity != "must" {
+                    breaking_changes.push(format!(
+                        "Certified 'must' rule '{}' ({}) severity downgraded to '{}'",
+                        or.name, id, nr.severity
+                    ));
+                }
+            }
+        } else {
+            rules_added.push(json!({
+                "id": id,
+                "name": nr.name,
+                "scope": nr.scope,
+                "severity": nr.severity,
+                "state": nr.state
+            }));
+        }
+    }
+    for (id, or) in &old_rules {
+        if !new_rules.contains_key(id) {
+            rules_removed.push(json!({
+                "id": id,
+                "name": or.name,
+                "scope": or.scope,
+                "severity": or.severity,
+                "state": or.state
+            }));
+            if or.state == "certified" {
+                breaking_changes.push(format!("Certified rule '{}' ({}) removed", or.name, id));
+            }
+        }
+    }
+
     breaking_changes.sort();
     json!({
         "from_version": old.version,
@@ -1351,6 +2016,7 @@ pub fn diff_ontologies(old: &VirtualOntology, new: &VirtualOntology) -> Value {
         "metrics": { "added": metrics_added, "removed": metrics_removed, "changed": metrics_changed },
         "concepts": { "added": concepts_added, "removed": concepts_removed },
         "links": { "added": links_added, "removed": links_removed },
+        "rules": { "added": rules_added, "removed": rules_removed, "changed": rules_changed },
     })
 }
 
@@ -1372,6 +2038,7 @@ pub fn plan_ontology_change(old: &VirtualOntology, new: &VirtualOntology) -> Val
     let mut affected_metrics: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut affected_synonyms: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut affected_links: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut affected_rules: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut impacted_model_ids: HashSet<String> = HashSet::new();
 
     let model_name_by_id: HashMap<&str, &str> = old
@@ -1616,6 +2283,80 @@ pub fn plan_ontology_change(old: &VirtualOntology, new: &VirtualOntology) -> Val
         }
     }
 
+    let old_rules: HashMap<&str, &OntologyRule> = old.rules.iter().map(|r| (r.id.as_str(), r)).collect();
+    let new_rules: HashMap<&str, &OntologyRule> = new.rules.iter().map(|r| (r.id.as_str(), r)).collect();
+    let propagate_rule_targets = |r: &OntologyRule,
+                                  aff_models: &mut std::collections::BTreeSet<String>,
+                                  aff_metrics: &mut std::collections::BTreeSet<String>,
+                                  aff_links: &mut std::collections::BTreeSet<String>| {
+        for t in &r.targets {
+            if model_name_by_id.contains_key(t.as_str()) {
+                aff_models.insert(model_label(t));
+            }
+            if let Some(m) = old_metrics.get(t.as_str()).or_else(|| new_metrics.get(t.as_str())) {
+                aff_metrics.insert(m.name.clone());
+                for b in &m.bindings {
+                    aff_models.insert(model_label(&b.model_id));
+                }
+            }
+            if old_links.contains_key(t.as_str()) || new_links.contains_key(t.as_str()) {
+                aff_links.insert(t.clone());
+            }
+        }
+    };
+    for (id, or) in &old_rules {
+        if or.scope == "model" && or.targets.iter().any(|t| impacted_model_ids.contains(t)) {
+            affected_rules.insert((*id).to_string());
+        }
+        match new_rules.get(id) {
+            None => {
+                removed_count += 1;
+                if or.state != "certified" {
+                    auto_removed += 1;
+                }
+                affected_rules.insert((*id).to_string());
+                propagate_rule_targets(or, &mut affected_models, &mut affected_metrics, &mut affected_links);
+                if or.locked {
+                    locked_violations.push(format!("Locked rule '{}' ({id}) removed", or.name));
+                }
+            }
+            Some(nr) => {
+                let changed = or.name != nr.name
+                    || or.statement != nr.statement
+                    || or.scope != nr.scope
+                    || or.targets != nr.targets
+                    || or.severity != nr.severity
+                    || or.tags != nr.tags
+                    || or.state != nr.state
+                    || or.locked != nr.locked;
+                if changed {
+                    changed_count += 1;
+                    affected_rules.insert((*id).to_string());
+                    propagate_rule_targets(or, &mut affected_models, &mut affected_metrics, &mut affected_links);
+                    propagate_rule_targets(nr, &mut affected_models, &mut affected_metrics, &mut affected_links);
+                    if or.locked {
+                        locked_violations.push(format!("Locked rule '{}' ({id}) modified", or.name));
+                    } else if or.state == "certified" && nr.state == "certified" {
+                        cert_modified += 1;
+                    }
+                    if or.severity == "must" && nr.severity != "must" {
+                        breaking_changes.push(format!(
+                            "Rule '{}' ({id}) severity weakened from 'must' to '{}'",
+                            or.name, nr.severity
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for (id, nr) in &new_rules {
+        if !old_rules.contains_key(id) {
+            added_count += 1;
+            affected_rules.insert((*id).to_string());
+            propagate_rule_targets(nr, &mut affected_models, &mut affected_metrics, &mut affected_links);
+        }
+    }
+
     breaking_changes.sort();
     breaking_changes.dedup();
     locked_violations.sort();
@@ -1657,6 +2398,7 @@ pub fn plan_ontology_change(old: &VirtualOntology, new: &VirtualOntology) -> Val
             "affected_metrics": affected_metrics.into_iter().collect::<Vec<_>>(),
             "affected_synonyms": affected_synonyms.into_iter().collect::<Vec<_>>(),
             "affected_links": affected_links.into_iter().collect::<Vec<_>>(),
+            "affected_rules": affected_rules.into_iter().collect::<Vec<_>>(),
         },
         "summary": {
             "added": added_count,

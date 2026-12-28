@@ -1894,6 +1894,7 @@ impl RouterEngine {
                         schema.model_name
                     )
                 });
+            let ont_for_rules = self.cached_ontology().await;
 
             let mut out_slots: Vec<(usize, Value)> = Vec::with_capacity(group_len);
             let mut blank_fallbacks: Vec<(usize, SingleQuerySpec)> = Vec::new();
@@ -1963,6 +1964,15 @@ impl RouterEngine {
                     "fused_count": group_len,
                     "elapsed_ms": elapsed_ms(t0),
                 });
+                let slot_rules = compact_applicable_rules(
+                    ont_for_rules.as_ref(),
+                    &schema,
+                    &orig.measures,
+                    &fcols,
+                );
+                if !slot_rules.is_empty() {
+                    proj["applicable_rules"] = json!(slot_rules);
+                }
                 if let Some(via) = routed_ref.get(&idx) {
                     proj["routed_model_via"] = json!(via);
                 }
@@ -2010,6 +2020,18 @@ impl RouterEngine {
                     }
                 }
             }
+            let ont_for_rules = self.cached_ontology().await;
+            let fused_schema = if ont_for_rules
+                .as_ref()
+                .map(|o| !o.rules.is_empty())
+                .unwrap_or(false)
+            {
+                self.resolve_model(base["model"].as_str().unwrap_or(&group[0].1.model))
+                    .await
+                    .ok()
+            } else {
+                None
+            };
             let projected_slots = group
                 .into_iter()
                 .map(|(idx, orig)| {
@@ -2020,9 +2042,11 @@ impl RouterEngine {
                         .iter()
                         .map(|m| m.to_lowercase())
                         .collect();
+                    let mut slot_measures: Vec<String> = orig.measures.clone();
                     for m in &orig.measures {
                         if let Some(resolved) = syn_map.get(&m.to_lowercase()) {
                             keep_lower.insert(resolved.to_lowercase());
+                            slot_measures.push(resolved.clone());
                         }
                     }
                     for gcol in &orig.group_by {
@@ -2060,6 +2084,27 @@ impl RouterEngine {
                             }
                         } else {
                             proj["returned_rows_sum"] = Value::Object(filtered);
+                        }
+                    }
+                    if let Some(ref sc) = fused_schema {
+                        let slot_cols: Vec<String> = orig
+                            .group_by
+                            .iter()
+                            .chain(orig.filters.iter().map(|f| &f.column))
+                            .cloned()
+                            .collect();
+                        let slot_rules = compact_applicable_rules(
+                            ont_for_rules.as_ref(),
+                            sc,
+                            &slot_measures,
+                            &slot_cols,
+                        );
+                        if slot_rules.is_empty() {
+                            if let Some(obj) = proj.as_object_mut() {
+                                obj.remove("applicable_rules");
+                            }
+                        } else {
+                            proj["applicable_rules"] = json!(slot_rules);
                         }
                     }
                     proj["fused"] = json!(true);
@@ -2603,6 +2648,37 @@ impl RouterEngine {
         let norm_dax = dax.split_whitespace().collect::<Vec<_>>().join(" ");
         let dax_hash = sha256_hex(&norm_dax);
 
+        // Resolve applicable business rules inline (0 overhead & omitted when no rules exist)
+        let applicable_rules: Vec<Value> = match self.cached_ontology().await {
+            Some(ref ont) if !ont.rules.is_empty() => {
+                if let Some(raw_dax) = spec.dax.as_deref() {
+                    let upper = raw_dax.to_uppercase();
+                    let ms: Vec<String> = schema
+                        .measures
+                        .iter()
+                        .filter(|m| upper.contains(&format!("[{}]", m.name.to_uppercase())))
+                        .map(|m| m.name.clone())
+                        .collect();
+                    let cs: Vec<String> = schema
+                        .columns
+                        .iter()
+                        .filter(|c| upper.contains(&format!("[{}]", c.name.to_uppercase())))
+                        .map(|c| format!("{}[{}]", c.table, c.name))
+                        .collect();
+                    compact_applicable_rules(Some(ont), &schema, &ms, &cs)
+                } else {
+                    let cols: Vec<String> = spec
+                        .group_by
+                        .iter()
+                        .chain(spec.filters.iter().map(|f| &f.column))
+                        .cloned()
+                        .collect();
+                    compact_applicable_rules(Some(ont), &schema, &spec.measures, &cols)
+                }
+            }
+            _ => Vec::new(),
+        };
+
         // Pre-compute strictly-additive measure names for `returned_rows_sum` (never sums ratios,
         // disconnected tables, or Calculation Groups like Current + YTD + PY + YoY %!)
         let group_by_unsafe_to_sum = spec.dax.is_none()
@@ -2729,6 +2805,9 @@ impl RouterEngine {
             }
             if !warnings.is_empty() {
                 resp["warnings"] = json!(warnings);
+            }
+            if !applicable_rules.is_empty() {
+                resp["applicable_rules"] = json!(applicable_rules);
             }
             return resp;
         }
@@ -2916,6 +2995,9 @@ impl RouterEngine {
         }
         if !warnings.is_empty() {
             resp["warnings"] = json!(warnings);
+        }
+        if !applicable_rules.is_empty() {
+            resp["applicable_rules"] = json!(applicable_rules);
         }
         resp
     }
@@ -3480,12 +3562,28 @@ impl RouterEngine {
                     (cv, pv, prev_res_opt, resolved, None, None)
                 }
             };
+        let explain_cols: Vec<String> = filters
+            .iter()
+            .chain(compare_filters.iter())
+            .map(|f| f.column.clone())
+            .chain(canon_decompose.iter().cloned())
+            .collect();
+        let explain_ont = self.cached_ontology().await;
+        let explain_applicable_rules = compact_applicable_rules(
+            explain_ont.as_ref(),
+            &schema,
+            std::slice::from_ref(&measure.name),
+            &explain_cols,
+        );
         let attach_route = |mut v: Value| -> Value {
             if let Some(ref via) = routed_model_via {
                 v["routed_model_via"] = json!(via);
             }
             if !explain_resolved_filters.is_empty() {
                 v["resolved_filters"] = json!(explain_resolved_filters);
+            }
+            if !explain_applicable_rules.is_empty() && v.get("applicable_rules").is_none() {
+                v["applicable_rules"] = json!(explain_applicable_rules);
             }
             v
         };
@@ -3939,6 +4037,19 @@ impl RouterEngine {
                     out["comparison_filter_hints"] = hints.clone();
                 }
             }
+            if !best_dim.is_empty() && explain_ont.as_ref().map(|o| !o.rules.is_empty()).unwrap_or(false) {
+                let mut cols_with_dim = explain_cols.clone();
+                cols_with_dim.push(best_dim.clone());
+                let rules_with_dim = compact_applicable_rules(
+                    explain_ont.as_ref(),
+                    &schema,
+                    std::slice::from_ref(&measure.name),
+                    &cols_with_dim,
+                );
+                if !rules_with_dim.is_empty() {
+                    out["applicable_rules"] = json!(rules_with_dim);
+                }
+            }
             return Ok(attach_route(out));
         }
 
@@ -4114,7 +4225,7 @@ impl RouterEngine {
         if !other_dimensions.is_empty() {
             contrib["other_dimensions"] = json!(other_dimensions);
         }
-        Ok(attach_route(json!({
+        let mut final_out = json!({
             "model": schema.model_name,
             "measure": measure.name,
             "expression": measure.expression,
@@ -4122,7 +4233,21 @@ impl RouterEngine {
             "value": cell_val,
             "contributors": contrib,
             "elapsed_ms": elapsed_ms(t0),
-        })))
+        });
+        if !best_dim.is_empty() && explain_ont.as_ref().map(|o| !o.rules.is_empty()).unwrap_or(false) {
+            let mut cols_with_dim = explain_cols.clone();
+            cols_with_dim.push(best_dim.clone());
+            let rules_with_dim = compact_applicable_rules(
+                explain_ont.as_ref(),
+                &schema,
+                std::slice::from_ref(&measure.name),
+                &cols_with_dim,
+            );
+            if !rules_with_dim.is_empty() {
+                final_out["applicable_rules"] = json!(rules_with_dim);
+            }
+        }
+        Ok(attach_route(final_out))
     }
 
     /// Execute a single-call fused `UNION(SELECTCOLUMNS(...))` DAX query for `explain`,
@@ -4430,6 +4555,24 @@ impl RouterEngine {
         res["elapsed_ms"] = json!(elapsed_ms(t0));
         Ok(res)
     }
+}
+
+fn compact_applicable_rules(
+    ont: Option<&VirtualOntology>,
+    schema: &ModelSchema,
+    measures: &[String],
+    columns: &[String],
+) -> Vec<Value> {
+    let Some(o) = ont else {
+        return Vec::new();
+    };
+    if o.rules.is_empty() {
+        return Vec::new();
+    }
+    ontology::matching_rules_for_query(o, &schema.model_id, &schema.model_name, measures, columns)
+        .into_iter()
+        .map(ontology::compact_rule_json)
+        .collect()
 }
 
 /// Normalize DAX-style bracketed (`[Sales Amount]`) or table-qualified (`'Key Measures'[Sales Amount]`,

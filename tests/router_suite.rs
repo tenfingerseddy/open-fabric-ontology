@@ -6395,4 +6395,623 @@ async fn regression_live_discover_and_explain_hardening() {
     let _ = sf_eng.query_batch(sf_specs).await.unwrap();
     assert_eq!(sf_calls.load(AtomicOrdering::SeqCst), 1, "warm multi-filter scalar batch must use 0 HTTP calls");
     sf_srv.abort();
+
+    // 46. Milestone 1 (v1.5.0): First-Class Business Rules (`rules[]`), JSON Schema v1.0 backward compat,
+    // draft preservation, validate/diff/plan locked-rule protection, <2ms FTS5 search/resolve/lineage,
+    // and automatic inline `applicable_rules` grounding on `query` (single + scalar-fused + same-grain fused)
+    // and `explain` (with 0 extra bytes when no rules match).
+    use open_fabric_ontology::ontology::{matching_rules_for_query, OntologyRule, Provenance};
+
+    // 46a. MCP tool schema stays <= 3800 bytes and exposes "rule" in ontology_search.kind
+    let mcp_tools = open_fabric_ontology::mcp::tool_definitions();
+    let mcp_bytes = serde_json::to_string(&mcp_tools).unwrap().len();
+    assert!(
+        mcp_bytes <= 3800,
+        "mcp_tools_bytes must stay <= 3800 after adding 'rule' kind (got: {mcp_bytes})"
+    );
+    let ont_search_tool = mcp_tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "ontology_search")
+        .unwrap();
+    let kind_enum = ont_search_tool["inputSchema"]["properties"]["kind"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(
+        kind_enum.iter().any(|v| v == "rule"),
+        "ontology_search kind enum must include 'rule' (got: {kind_enum:?})"
+    );
+
+    // 46b. JSON Schema defines optional `rules` + `$defs/rule` and keeps v1.0 snapshots backward-compatible
+    let schema_raw = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/schemas/virtual-ontology.v1.schema.json"
+    ))
+    .unwrap();
+    let schema_doc: Value = serde_json::from_str(&schema_raw).unwrap();
+    assert!(
+        !schema_doc["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "rules"),
+        "top-level 'rules' must remain optional in v1.0 schema for backward compatibility"
+    );
+    assert_eq!(schema_doc["properties"]["rules"]["items"]["$ref"], "#/$defs/rule");
+    let rule_def = &schema_doc["$defs"]["rule"];
+    assert_eq!(rule_def["additionalProperties"], false);
+    assert_eq!(
+        rule_def["properties"]["scope"]["enum"],
+        json!(["global", "model", "concept", "metric", "link"])
+    );
+    assert_eq!(
+        rule_def["properties"]["severity"]["enum"],
+        json!(["info", "guidance", "must"])
+    );
+
+    // Spin up a focused mock Fabric server for rule grounding tests (single query, scalar-fused, same-grain fused, explain)
+    let rule_router = axum::Router::new()
+        .route(
+            "/v1/workspaces",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "value": [{ "id": "ws-rules", "displayName": "RulesWS" }]
+                }))
+            }),
+        )
+        .route(
+            "/v1/workspaces/ws-rules/semanticModels",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "value": [{ "id": "sm-rules", "displayName": "FinanceSales" }]
+                }))
+            }),
+        )
+        .route(
+            "/v1.0/myorg/groups/ws-rules/datasets/sm-rules/refreshes",
+            axum::routing::get(|| async {
+                axum::Json(json!({ "value": [{ "endTime": "2026-12-28T14:00:00Z" }] }))
+            }),
+        )
+        .route(
+            "/v1.0/myorg/groups/ws-rules/datasets/sm-rules/executeQueries",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                let q = body["queries"][0]["query"].as_str().unwrap_or("");
+                if q.contains("INFO.VIEW.TABLES()") {
+                    return axum::Json(json!({
+                        "results": [{
+                            "tables": [{
+                                "rows": [
+                                    {"[K]":"T","[A]":"Sales","[B]":"","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                    {"[K]":"T","[A]":"Store","[B]":"","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                    {"[K]":"T","[A]":"Date","[B]":"","[C]":"0","[D]":"","[E]":"","[F]":"","[G]":""},
+                                    {"[K]":"C","[A]":"Sales","[B]":"StoreKey","[C]":"Int64","[D]":"","[E]":"1","[F]":"0","[G]":""},
+                                    {"[K]":"C","[A]":"Sales","[B]":"DateKey","[C]":"Int64","[D]":"","[E]":"1","[F]":"0","[G]":""},
+                                    {"[K]":"C","[A]":"Store","[B]":"StoreKey","[C]":"Int64","[D]":"","[E]":"0","[F]":"1","[G]":""},
+                                    {"[K]":"C","[A]":"Store","[B]":"Region","[C]":"String","[D]":"","[E]":"0","[F]":"0","[G]":""},
+                                    {"[K]":"C","[A]":"Date","[B]":"DateKey","[C]":"Int64","[D]":"","[E]":"0","[F]":"1","[G]":""},
+                                    {"[K]":"C","[A]":"Date","[B]":"Year","[C]":"Int64","[D]":"","[E]":"0","[F]":"0","[G]":""},
+                                    {"[K]":"M","[A]":"Sales","[B]":"Revenue","[C]":"SUM(Sales[Amt])","[D]":"$#,0","[E]":"Recognized net revenue","[F]":"Core","[G]":"0"},
+                                    {"[K]":"M","[A]":"Sales","[B]":"Units","[C]":"SUM(Sales[Qty])","[D]":"#,0","[E]":"Total units sold","[F]":"Core","[G]":"0"},
+                                    {"[K]":"R","[A]":"Sales","[B]":"StoreKey","[C]":"Store","[D]":"StoreKey","[E]":"1","[F]":"OneDirection","[G]":""},
+                                    {"[K]":"R","[A]":"Sales","[B]":"DateKey","[C]":"Date","[D]":"DateKey","[E]":"1","[F]":"OneDirection","[G]":""}
+                                ]
+                            }]
+                        }]
+                    }));
+                }
+                if q.contains("UNION(") {
+                    return axum::Json(json!({
+                        "results": [{
+                            "tables": [{
+                                "rows": [
+                                    {"[P]":"C","[D]":"__TOTAL__","[M]":"__TOTAL__","[V]":500.0},
+                                    {"[P]":"C","[D]":"'Store'[Region]","[M]":"North","[V]":300.0},
+                                    {"[P]":"C","[D]":"'Store'[Region]","[M]":"South","[V]":200.0}
+                                ]
+                            }]
+                        }]
+                    }));
+                }
+                if q.contains("\"__s0_m0\"") && q.contains("\"__s1_m0\"") {
+                    return axum::Json(json!({
+                        "results": [{
+                            "tables": [{
+                                "rows": [{"[__s0_m0]": 500.0, "[__s1_m0]": 42.0}]
+                            }]
+                        }]
+                    }));
+                }
+                if q.contains("\"Revenue\"") && q.contains("\"Units\"") {
+                    return axum::Json(json!({
+                        "results": [{
+                            "tables": [{
+                                "rows": [
+                                    {"Store[Region]": "North", "[Revenue]": 300.0, "[Units]": 25.0},
+                                    {"Store[Region]": "South", "[Revenue]": 200.0, "[Units]": 17.0}
+                                ]
+                            }]
+                        }]
+                    }));
+                }
+                if q.contains("\"Units\"") {
+                    return axum::Json(json!({
+                        "results": [{ "tables": [{ "rows": [{"[Units]": 42.0}] }] }]
+                    }));
+                }
+                axum::Json(json!({
+                    "results": [{ "tables": [{ "rows": [{"[Revenue]": 500.0}] }] }]
+                }))
+            }),
+        );
+    let r_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r_addr = r_listener.local_addr().unwrap();
+    let r_srv = tokio::spawn(async move {
+        let _ = axum::serve(r_listener, rule_router).await;
+    });
+    let r_http = FabricClient::build_http_client().unwrap();
+    let r_client = FabricClient::with_bases(
+        r_http.clone(),
+        AuthProvider::with_static_token(r_http, "tok-rules", "user-rules"),
+        &format!("http://{r_addr}/v1"),
+        &format!("http://{r_addr}/v1.0/myorg"),
+    );
+    let r_tmp = tempfile::tempdir().unwrap();
+    let r_cache = Arc::new(LocalCache::open(&r_tmp.path().join("rules.db")).unwrap());
+    let r_eng_base = RouterEngine::new(r_client.clone(), r_cache.clone(), Some("RulesWS".into()));
+    let r_models = r_eng_base.ensure_catalog(true, None).await.unwrap();
+
+    // 46c. v1.0 backward compatibility: drafted ontology with 0 rules skips serializing `rules`
+    let (v10_ont, _) = draft_from_models(&r_models, None);
+    let v10_json = serde_json::to_value(&v10_ont).unwrap();
+    assert!(
+        v10_json.get("rules").is_none(),
+        "empty rules must skip serializing so v1.0 snapshots produce 0 extra bytes"
+    );
+    let v10_roundtrip: VirtualOntology = serde_json::from_value(v10_json).unwrap();
+    assert!(v10_roundtrip.rules.is_empty());
+
+    // Build an ontology populated with rules across scopes & severities (must, guidance, info)
+    let steward_prov = Provenance {
+        source: "steward".into(),
+        updated_at: "2026-12-28T06:00:00Z".into(),
+        actor: Some("steward@contoso.com".into()),
+        decision_ref: Some("ADR-101".into()),
+    };
+    let auto_prov = Provenance {
+        source: "router_auto".into(),
+        updated_at: "2026-12-28T06:00:00Z".into(),
+        actor: None,
+        decision_ref: None,
+    };
+    let mut ont_with_rules = v10_ont.clone();
+    ont_with_rules.version = "v1.5.0-rules-1".into();
+    ont_with_rules.rules = vec![
+        OntologyRule {
+            id: "rule.fiscal_calendar".into(),
+            name: "Fiscal Calendar".into(),
+            statement: "Fiscal year runs July 1 to June 30; report FY alongside CY.".into(),
+            scope: "global".into(),
+            targets: vec![],
+            severity: "info".into(),
+            tags: vec!["calendar".into(), "fiscal".into()],
+            state: "certified".into(),
+            locked: false,
+            provenance: steward_prov.clone(),
+        },
+        OntologyRule {
+            id: "rule.revenue_intercompany".into(),
+            name: "Exclude Intercompany Revenue".into(),
+            statement: "Revenue always excludes intercompany transfers and unbilled accruals.".into(),
+            scope: "metric".into(),
+            targets: vec!["metric.revenue".into()],
+            severity: "must".into(),
+            tags: vec!["finance".into(), "intercompany".into()],
+            state: "certified".into(),
+            locked: true,
+            provenance: steward_prov.clone(),
+        },
+        OntologyRule {
+            id: "rule.finance_model_note".into(),
+            name: "Audited Ledger Basis".into(),
+            statement: "FinanceSales figures reflect posted GL entries only.".into(),
+            scope: "model".into(),
+            targets: vec!["sm-rules".into()],
+            severity: "guidance".into(),
+            tags: vec!["ledger".into()],
+            state: "auto".into(),
+            locked: false,
+            provenance: steward_prov.clone(),
+        },
+        OntologyRule {
+            id: "rule.region_rollup".into(),
+            name: "Region Territory Mapping".into(),
+            statement: "Store[Region] groups stores by active sales territory.".into(),
+            scope: "concept".into(),
+            targets: vec!["Store[Region]".into()],
+            severity: "guidance".into(),
+            tags: vec!["territory".into()],
+            state: "certified".into(),
+            locked: false,
+            provenance: steward_prov.clone(),
+        },
+        OntologyRule {
+            id: "rule.ephemeral_auto".into(),
+            name: "Uncertified Auto Hint".into(),
+            statement: "Temporary auto-generated note.".into(),
+            scope: "metric".into(),
+            targets: vec!["metric.units".into()],
+            severity: "info".into(),
+            tags: vec![],
+            state: "auto".into(),
+            locked: false,
+            provenance: auto_prov,
+        },
+    ];
+
+    // Validate serialized rules match `$defs/rule` required keys & allowed keys (strict additionalProperties=false check)
+    let serialized_ont = serde_json::to_value(&ont_with_rules).unwrap();
+    let allowed_rule_keys: std::collections::HashSet<&str> = rule_def["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let req_rule_keys: Vec<&str> = rule_def["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    for r_val in serialized_ont["rules"].as_array().unwrap() {
+        let obj = r_val.as_object().unwrap();
+        for rk in &req_rule_keys {
+            assert!(obj.contains_key(*rk), "serialized rule missing required key '{rk}'");
+        }
+        for k in obj.keys() {
+            assert!(
+                allowed_rule_keys.contains(k.as_str()),
+                "serialized rule has unexpected key '{k}' outside schema"
+            );
+        }
+    }
+
+    // 46d. validate_ontology passes on clean rules and exports to Ossie YAML
+    let val_clean = validate_ontology(&ont_with_rules);
+    assert!(
+        val_clean.ok && val_clean.rules == 5 && val_clean.certified_rules == 3 && val_clean.warnings.is_empty(),
+        "clean ontology with rules must validate cleanly (got: {val_clean:?})"
+    );
+    let ossie_out = export_ossie_yaml(&ont_with_rules);
+    assert!(
+        ossie_out.contains("rules:\n")
+            && ossie_out.contains("rule.revenue_intercompany")
+            && ossie_out.contains("Exclude Intercompany Revenue"),
+        "export_ossie_yaml must export rules[]"
+    );
+
+    // 46e. draft_from_models preserves steward, certified, and locked rules (and drops uncertified router_auto)
+    let (redrafted_rules, _) = draft_from_models(&r_models, Some(&ont_with_rules));
+    let kept_ids: Vec<&str> = redrafted_rules.rules.iter().map(|r| r.id.as_str()).collect();
+    assert!(
+        kept_ids.contains(&"rule.revenue_intercompany")
+            && kept_ids.contains(&"rule.fiscal_calendar")
+            && kept_ids.contains(&"rule.finance_model_note")
+            && kept_ids.contains(&"rule.region_rollup")
+            && !kept_ids.contains(&"rule.ephemeral_auto"),
+        "draft_from_models must preserve steward/certified/locked rules and drop uncertified router_auto rules (got: {kept_ids:?})"
+    );
+
+    // 46f. validate_ontology catches duplicate IDs, empty name/statement, invalid scope/severity/state,
+    // unknown target IDs, and warns clearly on empty targets for non-global scope
+    let mut bad_rules_ont = ont_with_rules.clone();
+    let dup_r = bad_rules_ont.rules[0].clone();
+    bad_rules_ont.rules.push(dup_r);
+    bad_rules_ont.rules.push(OntologyRule {
+        id: "rule.broken".into(),
+        name: "".into(),
+        statement: "".into(),
+        scope: "universe".into(),
+        targets: vec!["metric.does_not_exist".into()],
+        severity: "blocker".into(),
+        tags: vec![],
+        state: "draft".into(),
+        locked: false,
+        provenance: steward_prov.clone(),
+    });
+    bad_rules_ont.rules.push(OntologyRule {
+        id: "rule.empty_targets".into(),
+        name: "Missing Target Warning".into(),
+        statement: "Metric rule missing targets.".into(),
+        scope: "metric".into(),
+        targets: vec![],
+        severity: "info".into(),
+        tags: vec![],
+        state: "auto".into(),
+        locked: false,
+        provenance: steward_prov.clone(),
+    });
+    let bad_rep = validate_ontology(&bad_rules_ont);
+    assert!(!bad_rep.ok);
+    assert!(bad_rep.errors.iter().any(|e| e.contains("Duplicate rule id")));
+    assert!(bad_rep.errors.iter().any(|e| e.contains("name must not be empty")));
+    assert!(bad_rep.errors.iter().any(|e| e.contains("statement must not be empty")));
+    assert!(bad_rep.errors.iter().any(|e| e.contains("Invalid scope")));
+    assert!(bad_rep.errors.iter().any(|e| e.contains("Invalid severity")));
+    assert!(bad_rep.errors.iter().any(|e| e.contains("Invalid state")));
+    assert!(bad_rep.errors.iter().any(|e| e.contains("unknown metric target")));
+    assert!(
+        bad_rep.warnings.iter().any(|w| w.contains("empty targets")),
+        "validate_ontology must warn on non-global rule with empty targets (got: {:?})",
+        bad_rep.warnings
+    );
+
+    // 46g. diff_ontologies & plan_ontology_change detect locked rule edit + severity downgrade + blast_radius
+    let mut tampered_rules_ont = ont_with_rules.clone();
+    tampered_rules_ont.version = "v1.5.0-rules-2".into();
+    tampered_rules_ont
+        .rules
+        .iter_mut()
+        .find(|r| r.id == "rule.revenue_intercompany")
+        .unwrap()
+        .severity = "info".into();
+    let rule_diff = diff_ontologies(&ont_with_rules, &tampered_rules_ont);
+    assert_eq!(rule_diff["has_breaking_changes"], true);
+    assert!(!rule_diff["rules"]["changed"].as_array().unwrap().is_empty());
+    let rule_plan = plan_ontology_change(&ont_with_rules, &tampered_rules_ont);
+    assert_eq!(rule_plan["safe_to_apply"], false);
+    assert_eq!(rule_plan["risk_level"], "critical");
+    assert!(rule_plan["risk_score"].as_u64().unwrap_or(0) >= 75);
+    assert_eq!(rule_plan["summary"]["locked_violation_count"], 1);
+    assert!(
+        rule_plan["blast_radius"]["affected_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "rule.revenue_intercompany"),
+        "plan blast_radius must include affected_rules (got: {})",
+        rule_plan["blast_radius"]
+    );
+    assert!(
+        rule_plan["blast_radius"]["affected_metrics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "Revenue"),
+        "plan blast_radius must propagate rule target to affected_metrics"
+    );
+
+    // 46h. Direct helper ordering check: must -> guidance -> info
+    let direct_matched = matching_rules_for_query(
+        &ont_with_rules,
+        "sm-rules",
+        "FinanceSales",
+        &["Revenue".into()],
+        &["Store[Region]".into()],
+    );
+    let direct_sevs: Vec<&str> = direct_matched.iter().map(|r| r.severity.as_str()).collect();
+    assert_eq!(
+        direct_sevs,
+        vec!["must", "guidance", "guidance", "info"],
+        "matching_rules_for_query must order must -> guidance -> info"
+    );
+
+    // 46i. End-to-end engine with rules ontology: ontology_search(kind="rule"), ontology_resolve,
+    // ontology_lineage (< 2 ms), live/cached query, scalar-fused batch, same-grain fused batch, and explain!
+    let rules_file = r_tmp.path().join("rules.v1.json");
+    std::fs::write(
+        &rules_file,
+        serde_json::to_string_pretty(&ont_with_rules).unwrap(),
+    )
+    .unwrap();
+    let r_eng = RouterEngine::new(r_client.clone(), r_cache.clone(), Some("RulesWS".into()))
+        .with_ontology_path(Some(rules_file));
+
+    // Warm load + FTS5 index
+    let _ = r_eng.current_ontology(true).await.unwrap();
+    let t_search = Instant::now();
+    let rule_search = r_eng
+        .ontology_search("intercompany", Some("rule"), 10)
+        .await
+        .unwrap();
+    let search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        search_ms < 20.0 && rule_search["elapsed_ms"].as_f64().unwrap_or(99.0) < 2.0,
+        "ontology_search(kind='rule') must complete in < 2 ms (elapsed_ms: {})",
+        rule_search["elapsed_ms"]
+    );
+    assert_eq!(rule_search["matches"][0]["kind"], "rule");
+    assert_eq!(rule_search["matches"][0]["id"], "rule.revenue_intercompany");
+
+    let rev_resolve = r_eng.ontology_resolve("Revenue", Some("metric")).await.unwrap();
+    assert!(rev_resolve["elapsed_ms"].as_f64().unwrap_or(99.0) < 2.0);
+    let res_rules = rev_resolve["rules"].as_array().unwrap();
+    assert_eq!(res_rules[0]["id"], "rule.revenue_intercompany");
+    assert_eq!(res_rules[0]["severity"], "must");
+
+    let rev_lineage = r_eng.ontology_lineage("Revenue").await.unwrap();
+    assert_eq!(rev_lineage["found"], true);
+    assert_eq!(rev_lineage["rules"][0]["id"], "rule.revenue_intercompany");
+    let model_lineage = r_eng.ontology_lineage("FinanceSales").await.unwrap();
+    assert_eq!(model_lineage["found"], true);
+    assert_eq!(model_lineage["kind"], "model");
+    assert!(
+        model_lineage["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "rule.finance_model_note"),
+        "model lineage must attach matching model/global rules"
+    );
+
+    // Single query (cold + warm cache hit): surfaces applicable_rules ordered must -> guidance -> info
+    let q_cold = r_eng
+        .query_batch(vec![SingleQuerySpec {
+            model: "FinanceSales".into(),
+            measures: vec!["Revenue".into()],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    let q_rules = q_cold["applicable_rules"].as_array().unwrap();
+    assert_eq!(q_rules[0]["id"], "rule.revenue_intercompany");
+    assert_eq!(q_rules[0]["severity"], "must");
+    assert_eq!(q_rules[1]["id"], "rule.finance_model_note");
+    assert_eq!(q_rules[1]["severity"], "guidance");
+    assert_eq!(q_rules[2]["id"], "rule.fiscal_calendar");
+    assert_eq!(q_rules[2]["severity"], "info");
+    let q_warm = r_eng
+        .query_batch(vec![SingleQuerySpec {
+            model: "FinanceSales".into(),
+            measures: vec!["Revenue".into()],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert_eq!(q_warm["cached"], true);
+    assert_eq!(q_warm["applicable_rules"], q_cold["applicable_rules"]);
+
+    // Scalar-fused batch: slot 0 (Revenue) gets metric.revenue must-rule; slot 1 (Units) does NOT get Revenue's rule!
+    let scalar_batch = r_eng
+        .query_batch(vec![
+            SingleQuerySpec {
+                model: "FinanceSales".into(),
+                measures: vec!["Revenue".into()],
+                filters: vec![FilterSpec { column: "Date[Year]".into(), values: vec!["2025".into()], op: "is".into() }],
+                ..Default::default()
+            },
+            SingleQuerySpec {
+                model: "FinanceSales".into(),
+                measures: vec!["Units".into()],
+                filters: vec![FilterSpec { column: "Date[Year]".into(), values: vec!["2024".into()], op: "is".into() }],
+                ..Default::default()
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(scalar_batch["fused_calls_saved"], 1);
+    assert_eq!(
+        scalar_batch["results"][0]["applicable_rules"][0]["id"],
+        "rule.revenue_intercompany"
+    );
+    assert!(
+        !scalar_batch["results"][1]["applicable_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "rule.revenue_intercompany"),
+        "scalar-fused slot for Units must not leak Revenue's metric rule"
+    );
+
+    // Same-grain fused batch: slot 0 (Revenue + Region) gets Revenue + Region rules; slot 1 (Units + Region) omits Revenue rule!
+    let same_grain_batch = r_eng
+        .query_batch(vec![
+            SingleQuerySpec {
+                model: "FinanceSales".into(),
+                measures: vec!["Revenue".into()],
+                group_by: vec!["Store[Region]".into()],
+                ..Default::default()
+            },
+            SingleQuerySpec {
+                model: "FinanceSales".into(),
+                measures: vec!["Units".into()],
+                group_by: vec!["Store[Region]".into()],
+                ..Default::default()
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(same_grain_batch["fused_calls_saved"], 1);
+    assert_eq!(
+        same_grain_batch["results"][0]["applicable_rules"][0]["id"],
+        "rule.revenue_intercompany"
+    );
+    assert!(
+        same_grain_batch["results"][0]["applicable_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "rule.region_rollup"),
+        "grouped query on Store[Region] must surface concept rule on Store[Region]"
+    );
+    assert!(
+        !same_grain_batch["results"][1]["applicable_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "rule.revenue_intercompany"),
+        "same-grain fused slot for Units must not leak Revenue's metric rule"
+    );
+
+    // Explain surfaces applicable_rules (including concept rule for auto-picked Store[Region]!)
+    let exp_rules_res = r_eng
+        .explain("FinanceSales", "Revenue", vec![], vec![], None, 5)
+        .await
+        .unwrap();
+    let exp_rules = exp_rules_res["applicable_rules"].as_array().unwrap();
+    assert_eq!(exp_rules[0]["id"], "rule.revenue_intercompany");
+    assert_eq!(exp_rules[0]["severity"], "must");
+    assert!(
+        exp_rules.iter().any(|r| r["id"] == "rule.region_rollup"),
+        "explain must surface concept rule matching the auto-picked breakdown dimension Store[Region]"
+    );
+
+    // 46j. Zero-bloat guarantee: when an ontology has NO rules (or no matching rules),
+    // `query`, `explain`, `ontology_resolve`, and `ontology_lineage` OMIT `applicable_rules` / `rules` completely!
+    let mut non_matching_ont = v10_ont.clone();
+    non_matching_ont.rules = vec![OntologyRule {
+        id: "rule.only_units".into(),
+        name: "Units Only Rule".into(),
+        statement: "Applies only to Units.".into(),
+        scope: "metric".into(),
+        targets: vec!["metric.units".into()],
+        severity: "info".into(),
+        tags: vec![],
+        state: "certified".into(),
+        locked: false,
+        provenance: steward_prov,
+    }];
+    let non_match_file = r_tmp.path().join("non_match.v1.json");
+    std::fs::write(
+        &non_match_file,
+        serde_json::to_string_pretty(&non_matching_ont).unwrap(),
+    )
+    .unwrap();
+    let r_eng_nomatch = RouterEngine::new(r_client, r_cache, Some("RulesWS".into()))
+        .with_ontology_path(Some(non_match_file));
+    let q_nomatch = r_eng_nomatch
+        .query_batch(vec![SingleQuerySpec {
+            model: "FinanceSales".into(),
+            measures: vec!["Revenue".into()],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert!(
+        q_nomatch.get("applicable_rules").is_none(),
+        "query must omit applicable_rules completely when no rules match"
+    );
+    let exp_nomatch = r_eng_nomatch
+        .explain("FinanceSales", "Revenue", vec![], vec![], None, 5)
+        .await
+        .unwrap();
+    assert!(
+        exp_nomatch.get("applicable_rules").is_none(),
+        "explain must omit applicable_rules completely when no rules match"
+    );
+    let res_nomatch = r_eng_nomatch
+        .ontology_resolve("Revenue", Some("metric"))
+        .await
+        .unwrap();
+    assert!(
+        res_nomatch.get("rules").is_none(),
+        "ontology_resolve must omit rules completely when no rules match"
+    );
+    let lin_nomatch = r_eng_nomatch.ontology_lineage("Revenue").await.unwrap();
+    assert!(
+        lin_nomatch.get("rules").is_none(),
+        "ontology_lineage must omit rules completely when no rules match"
+    );
+    r_srv.abort();
 }

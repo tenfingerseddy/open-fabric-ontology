@@ -26,6 +26,10 @@
     "links": {
       "type": "array",
       "items": { "$ref": "#/$defs/link" }
+    },
+    "rules": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/rule" }
     }
   },
   "$defs": {
@@ -210,6 +214,29 @@
         "modelId": { "type": "string", "minLength": 1 },
         "table": { "type": "string", "minLength": 1 },
         "column": { "type": "string", "minLength": 1 }
+      }
+    },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "statement", "scope", "severity", "state", "provenance"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "statement": { "type": "string", "minLength": 1 },
+        "scope": { "type": "string", "enum": ["global", "model", "concept", "metric", "link"] },
+        "targets": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "severity": { "type": "string", "enum": ["info", "guidance", "must"] },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "state": { "$ref": "#/$defs/servedState" },
+        "locked": { "type": "boolean" },
+        "provenance": { "$ref": "#/$defs/provenance" }
       }
     }
   }

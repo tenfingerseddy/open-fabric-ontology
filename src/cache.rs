@@ -426,6 +426,35 @@ impl LocalCache {
                 params![scope_key, l.id, label, l.state, mids, syns, l.cardinality],
             )?;
         }
+        for r in &ont.rules {
+            let mut syns_parts: Vec<&str> = Vec::with_capacity(r.tags.len() + r.targets.len() + 2);
+            syns_parts.push(r.scope.as_str());
+            syns_parts.push(r.severity.as_str());
+            for tag in &r.tags {
+                syns_parts.push(tag.as_str());
+            }
+            for target in &r.targets {
+                syns_parts.push(target.as_str());
+            }
+            let syns = syns_parts.join(" ");
+            let mids: Vec<&str> = if r.scope == "model" {
+                r.targets.iter().map(String::as_str).collect()
+            } else {
+                Vec::new()
+            };
+            tx.execute(
+                "INSERT INTO ontology_fts VALUES (?1, 'rule', ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    scope_key,
+                    r.id,
+                    r.name,
+                    r.state,
+                    mids.join(","),
+                    syns,
+                    r.statement
+                ],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }

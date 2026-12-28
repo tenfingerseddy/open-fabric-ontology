@@ -103,13 +103,13 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "ontology_search",
-            "description": "Search Virtual Ontology models, concepts, metrics, links, and synonyms (<2 ms).",
+            "description": "Search Virtual Ontology models, concepts, metrics, links, rules, and synonyms (<2 ms).",
             "annotations": readonly_annotations("Search Ontology", false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["model", "concept", "metric", "link"] },
+                    "kind": { "type": "string", "enum": ["model", "concept", "metric", "link", "rule"] },
                     "limit": { "type": "integer" }
                 }
             }

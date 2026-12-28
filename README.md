@@ -45,7 +45,7 @@ Microsoft's **old preview Fabric Ontology experience** retires on **January 31, 
 | **AI turn efficiency** | Built-in portal / Fabric agent experiences | Serial explore + manual DAX retries | **Single-call fused `explain`, automatic batch fusion, inline `valid_values` hints** |
 | **Discovery at scale** | Manual item generation / sync | Live round-trips per session | **1 fused `INFO.VIEW.*` call per model (-75% API load) + `< 2 ms` FTS5 & Vector Spotlight** |
 | **Auth and isolation** | Fabric workspace / item permissions | Interactive user auth | **Work-account login, `az login` (isolated per `AZURE_CONFIG_DIR`), Service Principal, and OBO Bearer RLS** |
-| **Guardrails** | Natural-language rules + source security | Model errors after round-trip | **Pre-flight blocks bad ratio `SUM`/`SUMX`, warns on disconnected joins and KPI formula conflicts** |
+| **Business rules & guardrails** | Natural-language rules + source security | Model errors after round-trip | **First-class `rules[]` surfaced inline on live `query`/`explain`, plus pre-flight ratio `SUM`/`SUMX` blocks, join checks, and KPI conflict warnings** |
 | **Non-Semantic-Model sources & GQL** | Lakehouse, Eventhouse, Warehouse, SQL, optional Graph GQL, portal UI | Semantic Models | **Out of scope (Semantic Models only; headless CLI + MCP/HTTP server)** |
 
 ## 30-Second Quickstart (No Rust Required)
@@ -115,14 +115,14 @@ open-fabric-ontology --ontology "onelake://Finance Prod/Corp.Lakehouse/Files/ont
 
 1. **`discover`:** Scans live Fabric models via a single fused `INFO.VIEW.*` query per model (`-75%` API calls) into a local user-scoped `SQLite FTS5` + quantized `Vector Spotlight` hybrid index (`< 2 ms` search). Prunes wide schemas (`-66%` to `-87%` tokens), ranks exact matches first, auto-links shared keys across models, marks non-additive ratios, and flags conflicting KPI formulas.
 2. **`peek`:** Checks real distinct values, exact full-column min/max date ranges, and total distinct counts (cached per user and refresh). Accepts `Table[Column]` shorthand, auto-routes when `model` is omitted, and pushes `CONTAINSSTRING` search to VertiPaq on large columns.
-3. **`query`:** Runs 1 to 12 queries in parallel across multiple models over warm HTTP/2. Supports structured slices (13 filter ops, ISO dates/timestamps, auto-healed filter values, forgiving inputs, and `cross_model_filter` auto-bridging via verified `TREATAS` links) or full read-only `EVALUATE` DAX. Fuses same-grain queries into one HTTP call, omits `model` to auto-route certified KPIs, blocks illegal ratio `SUM`/`SUMX`, and caches per user and refresh.
-4. **`explain`:** Single-shot parallel top-drivers breakdown (including negative-total shortfalls), YoY variance attribution (`compare_filters`), non-additive guards, and leave-one-out blank-cell diagnosis with inline `valid_values`.
+3. **`query`:** Runs 1 to 12 queries in parallel across multiple models over warm HTTP/2. Supports structured slices (13 filter ops, ISO dates/timestamps, auto-healed filter values, forgiving inputs, and `cross_model_filter` auto-bridging via verified `TREATAS` links) or full read-only `EVALUATE` DAX. Fuses same-grain AND multi-filter scalar batches into one HTTP call, omits `model` to auto-route certified KPIs, blocks illegal ratio `SUM`/`SUMX`, surfaces matching `applicable_rules` inline, and caches per user and refresh.
+4. **`explain`:** Single-call fused `UNION` top-drivers breakdown (including negative-total shortfalls) and YoY variance attribution (`compare_filters`), non-additive guards, 1-call `ROW` blank-cell diagnosis with inline `valid_values`, and automatic inline `applicable_rules` grounding.
 
 ### Open Virtual Ontology Tools
 
-5. **`ontology_search`:** Searches models, concepts, metrics, links, and business synonyms in `< 2 ms` via local SQLite FTS5.
-6. **`ontology_resolve`:** Resolves a business term, synonym, or DAX reference to its canonical metric or concept, preferring `certified` items and flagging `conflicted` terms.
-7. **`ontology_lineage`:** Returns full provenance, owning model bindings, DAX/schema hashes, additivity safety, and verified cross-model links.
+5. **`ontology_search`:** Searches models, concepts, metrics, links, business rules, and synonyms in `< 2 ms` via local SQLite FTS5.
+6. **`ontology_resolve`:** Resolves a business term, synonym, or DAX reference to its canonical metric or concept (with matching business rules), preferring `certified` items and flagging `conflicted` terms.
+7. **`ontology_lineage`:** Returns full provenance, owning model bindings, DAX/schema hashes, additivity safety, verified cross-model links, and governing business rules.
 
 ## Shared Portable OneLake Ontology, GitOps, and Apache Ossie Export
 
