@@ -11269,3 +11269,271 @@ fn check_54_flat_direct_lake_models_prefix_stripping_and_steward_only_key_links(
     assert_eq!(path["reachable"], true, "54d: Forecasts -> Branches <- Guardrails path must exist: {path}");
     assert_eq!(path["hops"], 2, "54d: expected 2-hop path via Branches: {path}");
 }
+
+#[tokio::test]
+async fn check_55_ontology_aware_query_peek_explain_concept_and_property_resolution() {
+    use open_fabric_ontology::ontology::{
+        ConceptBinding, EntityProperty, OntologyConcept, OntologyNamespace, PropertyBinding,
+        Provenance,
+    };
+
+    let (mock_url, mock_state) = start_mock_fabric(10).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let http_client = FabricClient::build_http_client().unwrap();
+    let mk_engine = |user_tag: &str, ont_path: Option<&std::path::Path>| {
+        let auth = AuthProvider::with_static_token(http_client.clone(), user_tag, user_tag);
+        let fabric = FabricClient::with_bases(
+            http_client.clone(),
+            auth,
+            &format!("{mock_url}/v1"),
+            &format!("{mock_url}/v1.0/myorg"),
+        );
+        let cache = std::sync::Arc::new(
+            LocalCache::open(&tmp.path().join(format!("{user_tag}.sqlite"))).unwrap(),
+        );
+        let eng = RouterEngine::new(fabric, cache, None);
+        if let Some(p) = ont_path {
+            eng.with_ontology_source(Some(OntologySource::parse(p.to_str().unwrap()).unwrap()))
+        } else {
+            eng
+        }
+    };
+
+    let base_eng = mk_engine("user-check-55", None);
+    let live_models = base_eng.ensure_catalog(true, None).await.unwrap();
+    let (mut ont, _) = draft_from_models(&live_models, None);
+
+    let prov = Provenance {
+        source: "steward".into(),
+        updated_at: "2026-12-29T00:00:00Z".into(),
+        actor: None,
+        decision_ref: None,
+    };
+    ont.namespaces.push(OntologyNamespace {
+        id: "ns.ops".into(),
+        name: "Operations".into(),
+        description: "Operations namespace".into(),
+        owner_team: Some("Ops".into()),
+        state: "certified".into(),
+        locked: false,
+        provenance: prov.clone(),
+    });
+    ont.concepts.push(OntologyConcept {
+        id: "concept.plant".into(),
+        name: "Plant".into(),
+        description: "Physical operating site.".into(),
+        synonyms: vec!["Facility".into()],
+        namespace: Some("ns.ops".into()),
+        extends: None,
+        keyless: false,
+        key_type: "String".into(),
+        properties: vec![EntityProperty {
+            name: "Site Territory".into(),
+            data_type: "String".into(),
+            description: "Geographic territory of the operating site.".into(),
+            synonyms: vec!["Geo".into()],
+            shared_property_id: None,
+            bindings: vec![PropertyBinding {
+                model_id: "sm-ops".into(),
+                table: "Asset".into(),
+                column: "Region".into(),
+            }],
+        }],
+        shared_property_refs: vec![],
+        bindings: vec![ConceptBinding {
+            model_id: "sm-ops".into(),
+            table: "Asset".into(),
+            key_column: "AssetId".into(),
+            label_column: None,
+            parent_column: Some("ParentAssetId".into()),
+            source_binding: None,
+        }],
+        state: "certified".into(),
+        locked: false,
+        provenance: prov.clone(),
+    });
+    ont.concepts.push(OntologyConcept {
+        id: "concept.critical_plant".into(),
+        name: "Critical Plant".into(),
+        description: "Tier-1 critical operating site.".into(),
+        synonyms: vec![],
+        namespace: Some("ns.ops".into()),
+        extends: Some("concept.plant".into()),
+        keyless: false,
+        key_type: "String".into(),
+        properties: vec![],
+        shared_property_refs: vec![],
+        bindings: vec![],
+        state: "certified".into(),
+        locked: false,
+        provenance: prov,
+    });
+    for m in &mut ont.metrics {
+        if m.name == "Net Revenue" {
+            m.synonyms.push("takings".into());
+        }
+    }
+    let ont_path = tmp.path().join("ont55.json");
+    std::fs::write(&ont_path, serde_json::to_string_pretty(&ont).unwrap()).unwrap();
+
+    let eng = mk_engine("user-check-55-ont", Some(&ont_path));
+    eng.ensure_catalog(true, None).await.unwrap();
+
+    // 55a: Query using concept-as-table (`Plant[Region]`) & steward property inherited via extends (`Critical Plant[Geo]`)
+    let q1 = eng
+        .query_batch(vec![SingleQuerySpec {
+            model: "Operations_SM".into(),
+            measures: vec!["Active Assets".into()],
+            group_by: vec!["Plant[Region]".into()],
+            filters: vec![FilterSpec {
+                column: "Critical Plant[Geo]".into(),
+                op: "is".into(),
+                values: vec!["North".into()],
+            }],
+            sort_by: Some("Active Assets".into()),
+            descending: true,
+            top: None,
+            dax: None,
+            cross_model_filter: None,
+            max_rows: 100,
+        }])
+        .await
+        .unwrap();
+    assert_eq!(q1["ok"], true, "55a: concept-as-table & inherited property query must succeed: {q1}");
+    assert!(
+        q1["resolved_columns"].as_array().map(|a| a.len()).unwrap_or(0) >= 2,
+        "55a: resolved_columns receipt must surface ontology rewrites: {q1}"
+    );
+    assert!(
+        q1["dax"].as_str().unwrap_or("").contains("'Asset'[Region]"),
+        "55a: DAX must target canonical Asset[Region]: {q1}"
+    );
+
+    // 55b: Bare concept (`Facility` synonym -> `Assets[AssetName]`) and bare property (`Site Territory` -> `Assets[Region]`)
+    let q_bare = eng
+        .query_batch(vec![SingleQuerySpec {
+            model: "Operations_SM".into(),
+            measures: vec!["Active Assets".into()],
+            group_by: vec!["Facility".into(), "Site Territory".into()],
+            filters: vec![],
+            sort_by: None,
+            descending: true,
+            top: None,
+            dax: None,
+            cross_model_filter: None,
+            max_rows: 100,
+        }])
+        .await
+        .unwrap();
+    assert_eq!(q_bare["ok"], true, "55b: bare concept synonym & steward property group_by must succeed: {q_bare}");
+    let dax_bare = q_bare["dax"].as_str().unwrap_or("");
+    assert!(
+        dax_bare.contains("'Asset'[AssetId]") && dax_bare.contains("'Asset'[Region]"),
+        "55b: bare Facility + Site Territory must map to Asset[AssetId] & Asset[Region]: {q_bare}"
+    );
+
+    // 55c: Peek using concept-as-table (`table="Plant", column="Geo"`) AND omitted-model auto-routing (`column="Critical Plant[Site Territory]"`)
+    let pk1 = eng.peek("Operations_SM", "Plant", "Geo", None, 20).await.unwrap();
+    assert_eq!(pk1["table"], "Asset", "55c: peek resolves concept table Plant -> Asset: {pk1}");
+    assert_eq!(pk1["column"], "Region", "55c: peek resolves steward property synonym Geo -> Region: {pk1}");
+    let pk_auto = eng.peek("", "", "Critical Plant[Site Territory]", None, 20).await.unwrap();
+    assert_eq!(pk_auto["model"], "Operations_SM", "55c: omitted-model peek auto-routes via ontology property: {pk_auto}");
+    assert_eq!(pk_auto["column"], "Region");
+
+    // 55d: Explain using ontology concept + property in `decompose_by` and `filters`
+    let exp = eng
+        .explain(
+            "Operations_SM",
+            "Active Assets",
+            vec![FilterSpec {
+                column: "Geo".into(),
+                op: "is".into(),
+                values: vec!["North".into()],
+            }],
+            vec![],
+            Some("Facility"),
+            5,
+        )
+        .await
+        .unwrap();
+    assert_eq!(exp["model"], "Operations_SM", "55d: explain with ontology property filter + concept decompose_by must succeed: {exp}");
+    assert!(exp["value"].is_number(), "55d: explain returned live value: {exp}");
+    assert!(exp.to_string().contains("AssetId"), "55d: Facility resolved to Asset[AssetId] in explain: {exp}");
+
+    // 55e: Model-scoped ambiguous synonym (`takings` exists in BOTH Finance_SM and Sales_SM) resolves cleanly when model is specified!
+    let q_fin = eng
+        .query_batch(vec![SingleQuerySpec {
+            model: "Finance_SM".into(),
+            measures: vec!["takings".into()],
+            group_by: vec![],
+            filters: vec![],
+            sort_by: None,
+            descending: true,
+            top: None,
+            dax: None,
+            cross_model_filter: None,
+            max_rows: 10,
+        }])
+        .await
+        .unwrap();
+    assert_eq!(q_fin["ok"], true, "55e: model-scoped synonym 'takings' must resolve cleanly on Finance_SM: {q_fin}");
+    assert!(
+        q_fin["dax"].as_str().unwrap_or("").contains("[Net Revenue]"),
+        "55e: 'takings' resolved to [Net Revenue] on Finance_SM: {q_fin}"
+    );
+
+    // 55f: Mixed raw (`Assets[Region]`) + ontology (`Critical Plant[Geo]`) slots in query_batch fuse into 1 Fabric HTTP call!
+    let before_calls = mock_state.query_calls.load(std::sync::atomic::Ordering::SeqCst);
+    let fused = eng
+        .query_batch(vec![
+            SingleQuerySpec {
+                model: "Operations_SM".into(),
+                measures: vec!["Active Assets".into()],
+                group_by: vec!["Asset[Region]".into()],
+                filters: vec![FilterSpec {
+                    column: "Asset[Region]".into(),
+                    op: "is".into(),
+                    values: vec!["South".into()],
+                }],
+                sort_by: None,
+                descending: true,
+                top: None,
+                dax: None,
+                cross_model_filter: None,
+                max_rows: 10,
+            },
+            SingleQuerySpec {
+                model: "Operations_SM".into(),
+                measures: vec!["Active Assets".into()],
+                group_by: vec!["Critical Plant[Geo]".into()],
+                filters: vec![FilterSpec {
+                    column: "Plant[Site Territory]".into(),
+                    op: "is".into(),
+                    values: vec!["South".into()],
+                }],
+                sort_by: None,
+                descending: true,
+                top: None,
+                dax: None,
+                cross_model_filter: None,
+                max_rows: 10,
+            },
+        ])
+        .await
+        .unwrap();
+    let after_calls = mock_state.query_calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        fused["results"][0]["ok"], true,
+        "55f: mixed raw+ontology batch slot 0 must succeed: {fused}"
+    );
+    assert_eq!(
+        fused["results"][1]["ok"], true,
+        "55f: mixed raw+ontology batch slot 1 must succeed: {fused}"
+    );
+    assert_eq!(
+        after_calls - before_calls,
+        1,
+        "55f: mixed raw Assets[Region] + ontology Critical Plant[Geo] must fuse into 1 Fabric HTTP call! delta={}",
+        after_calls - before_calls
+    );
+}

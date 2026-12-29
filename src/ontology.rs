@@ -2750,6 +2750,242 @@ fn item_matches_namespace_filter(
     false
 }
 
+/// Resolve a requested measure name, namespace-qualified name (`finance:Net Revenue`),
+/// metric ID, or synonym scoped strictly to `model_id`.
+/// Succeeds even when the same name/synonym exists on another model, as long as it resolves
+/// unambiguously on `model_id` (preferring `certified` over `auto`).
+pub fn resolve_measure_on_model(
+    ont: &VirtualOntology,
+    model_id: &str,
+    requested: &str,
+) -> Option<String> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (ns_filter, needle) = split_namespace_term(ont, trimmed);
+    if needle.is_empty() {
+        return None;
+    }
+    let mut hits: Vec<(u8, String)> = Vec::new();
+    for m in &ont.metrics {
+        let model_ids: Vec<&str> = m.bindings.iter().map(|b| b.model_id.as_str()).collect();
+        if let Some(ref nsf) = ns_filter {
+            if !item_matches_namespace_filter(ont, m.namespace.as_deref(), &model_ids, nsf) {
+                continue;
+            }
+        }
+        let matching_binding = m
+            .bindings
+            .iter()
+            .find(|b| b.model_id.eq_ignore_ascii_case(model_id));
+        let Some(binding) = matching_binding else {
+            continue;
+        };
+        let matched = m.id.eq_ignore_ascii_case(&needle)
+            || m.name.eq_ignore_ascii_case(&needle)
+            || binding.measure.eq_ignore_ascii_case(&needle)
+            || m.synonyms.iter().any(|s| s.eq_ignore_ascii_case(&needle));
+        if matched {
+            let rank = match m.state.as_str() {
+                "certified" => 0u8,
+                "auto" => 1u8,
+                _ => 2u8,
+            };
+            if !hits.iter().any(|(_, mea)| mea.eq_ignore_ascii_case(&binding.measure)) {
+                hits.push((rank, binding.measure.clone()));
+            }
+        }
+    }
+    if hits.is_empty() {
+        return None;
+    }
+    hits.sort_by_key(|(r, _)| *r);
+    let best_rank = hits[0].0;
+    let top: Vec<&str> = hits
+        .iter()
+        .filter(|(r, _)| *r == best_rank)
+        .map(|(_, mea)| mea.as_str())
+        .collect();
+    if top.len() == 1 {
+        Some(top[0].to_string())
+    } else {
+        None
+    }
+}
+
+/// Resolve an ontology concept-as-table (`Account[Segment]`, `Enterprise Customer[Tier]`)
+/// or bare concept/property name (`Account`, `Tier`) into an exact `(table, column)` pair
+/// bound to `model_id` (including inherited `extends` bindings and properties).
+/// Returns:
+/// - `Ok(Some((table, column)))` on unambiguous ontology match
+/// - `Ok(None)` when no ontology concept/property matched
+/// - `Err(msg)` when multiple distinct `(table, column)` bindings match ambiguously
+pub fn resolve_concept_column_on_model(
+    ont: &VirtualOntology,
+    model_id: &str,
+    concept_ref: Option<&str>,
+    column_ref: &str,
+) -> Result<Option<(String, String)>, String> {
+    let col_t = column_ref.trim();
+    if col_t.is_empty() {
+        return Ok(None);
+    }
+
+    let concept_binding_on_model = |c: &OntologyConcept| -> Option<ConceptBinding> {
+        if let Some(b) = c
+            .bindings
+            .iter()
+            .find(|b| b.model_id.eq_ignore_ascii_case(model_id))
+        {
+            return Some(b.clone());
+        }
+        for anc in concept_ancestors(ont, c) {
+            if let Some(b) = anc
+                .bindings
+                .iter()
+                .find(|b| b.model_id.eq_ignore_ascii_case(model_id))
+            {
+                return Some(b.clone());
+            }
+        }
+        None
+    };
+
+    let concept_matches_ref = |c: &OntologyConcept, raw_ref: &str| -> bool {
+        let (ns_filter, needle) = split_namespace_term(ont, raw_ref);
+        if needle.is_empty() {
+            return false;
+        }
+        if let Some(ref nsf) = ns_filter {
+            let mut mids: Vec<&str> = c.bindings.iter().map(|b| b.model_id.as_str()).collect();
+            if mids.is_empty() {
+                mids.push(model_id);
+            }
+            if !item_matches_namespace_filter(ont, c.namespace.as_deref(), &mids, nsf) {
+                return false;
+            }
+        }
+        c.id.eq_ignore_ascii_case(&needle)
+            || c.name.eq_ignore_ascii_case(&needle)
+            || c.synonyms.iter().any(|s| s.eq_ignore_ascii_case(&needle))
+    };
+
+    let push_unique = |out: &mut Vec<(String, String)>, t: String, c: String| {
+        if !t.is_empty()
+            && !c.is_empty()
+            && !out
+                .iter()
+                .any(|(et, ec)| et.eq_ignore_ascii_case(&t) && ec.eq_ignore_ascii_case(&c))
+        {
+            out.push((t, c));
+        }
+    };
+
+    if let Some(cref) = concept_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut prop_hits: Vec<(String, String)> = Vec::new();
+        let mut table_hits: Vec<(String, String)> = Vec::new();
+        for c in &ont.concepts {
+            if !concept_matches_ref(c, cref) {
+                continue;
+            }
+            for ep in effective_concept_properties(ont, c) {
+                let prop_match = ep.name.eq_ignore_ascii_case(col_t)
+                    || ep.synonyms.iter().any(|s| s.eq_ignore_ascii_case(col_t));
+                if prop_match {
+                    for pb in ep
+                        .bindings
+                        .iter()
+                        .filter(|b| b.model_id.eq_ignore_ascii_case(model_id))
+                    {
+                        push_unique(&mut prop_hits, pb.table.clone(), pb.column.clone());
+                    }
+                }
+            }
+            if let Some(cb) = concept_binding_on_model(c) {
+                push_unique(&mut table_hits, cb.table, col_t.to_string());
+            }
+        }
+        let chosen = if !prop_hits.is_empty() {
+            prop_hits
+        } else {
+            table_hits
+        };
+        if chosen.len() == 1 {
+            return Ok(Some(chosen.into_iter().next().unwrap()));
+        }
+        if chosen.len() > 1 {
+            let opts: Vec<String> = chosen.iter().map(|(t, c)| format!("{t}[{c}]")).collect();
+            return Err(format!(
+                "Ontology column '{cref}[{col_t}]' is ambiguous on this model: specify one of {}.",
+                opts.join(", ")
+            ));
+        }
+        return Ok(None);
+    }
+
+    // Bare term: 1) Check unambiguous steward/effective property (or synonym) bound to model_id
+    let mut prop_hits: Vec<(String, String)> = Vec::new();
+    for c in &ont.concepts {
+        for ep in effective_concept_properties(ont, c) {
+            let prop_match = ep.name.eq_ignore_ascii_case(col_t)
+                || ep.synonyms.iter().any(|s| s.eq_ignore_ascii_case(col_t));
+            if prop_match {
+                for pb in ep
+                    .bindings
+                    .iter()
+                    .filter(|b| b.model_id.eq_ignore_ascii_case(model_id))
+                {
+                    push_unique(&mut prop_hits, pb.table.clone(), pb.column.clone());
+                }
+            }
+        }
+    }
+    if prop_hits.len() == 1 {
+        return Ok(Some(prop_hits.into_iter().next().unwrap()));
+    }
+    if prop_hits.len() > 1 {
+        let opts: Vec<String> = prop_hits.iter().map(|(t, c)| format!("{t}[{c}]")).collect();
+        return Err(format!(
+            "Ontology property '{col_t}' is ambiguous on this model: specify one of {}.",
+            opts.join(", ")
+        ));
+    }
+
+    // 2) Check unambiguous ontology concept bound to model_id -> default label_column or key_column
+    let mut concept_hits: Vec<(String, String)> = Vec::new();
+    for c in &ont.concepts {
+        if !concept_matches_ref(c, col_t) {
+            continue;
+        }
+        if let Some(cb) = concept_binding_on_model(c) {
+            let target_col = cb
+                .label_column
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(cb.key_column.as_str())
+                .trim()
+                .to_string();
+            push_unique(&mut concept_hits, cb.table, target_col);
+        }
+    }
+    if concept_hits.len() == 1 {
+        return Ok(Some(concept_hits.into_iter().next().unwrap()));
+    }
+    if concept_hits.len() > 1 {
+        let opts: Vec<String> = concept_hits
+            .iter()
+            .map(|(t, c)| format!("{t}[{c}]"))
+            .collect();
+        return Err(format!(
+            "Ontology concept '{col_t}' is ambiguous on this model: specify one of {}.",
+            opts.join(", ")
+        ));
+    }
+    Ok(None)
+}
+
 /// Return all applicable business rules for a live query or explain call, ordered
 /// strictly `must -> guidance -> info` (then `certified -> auto -> conflicted`, then `id`).
 /// Matches `global` rules, `namespace` rules for any touched model/metric/concept/ancestor/link namespace,

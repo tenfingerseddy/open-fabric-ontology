@@ -1,6 +1,6 @@
 {
   "name": "open-fabric-ontology-fabric-app",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "private": true,
   "type": "module",
   "description": "Microsoft Fabric App host runtime and Fabric Local AI pack for Open Fabric Ontology",

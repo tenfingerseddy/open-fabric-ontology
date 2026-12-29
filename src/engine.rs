@@ -565,6 +565,15 @@ impl RouterEngine {
             }
         }
         let ont = self.cached_ontology().await?;
+        if let Some(mea) = ontology::resolve_measure_on_model(&ont, &schema.model_id, &bare) {
+            if let Some(m) = schema
+                .measures
+                .iter()
+                .find(|m| m.name.eq_ignore_ascii_case(&mea))
+            {
+                return Some(m.name.clone());
+            }
+        }
         let resolved = ontology::resolve_term(&ont, &bare, Some("metric"));
         if resolved["ambiguous"].as_bool().unwrap_or(true) {
             return None;
@@ -845,7 +854,7 @@ impl RouterEngine {
                 .map(String::as_str)
                 .chain(filters.iter().map(|f| f.column.as_str()))
             {
-                if resolve_column_spec(m, col_spec).is_err() {
+                if resolve_column_spec_with_ont(m, col_spec, ont.as_ref()).is_err() {
                     col_mismatch += 1;
                 }
             }
@@ -1445,6 +1454,7 @@ impl RouterEngine {
     ) -> Result<Value> {
         let t0 = Instant::now();
         let user_hash = self.fabric.auth().user_hash().await?;
+        let ont = self.cached_ontology().await;
         let (schema, routed_via) = if model_name.trim().is_empty() {
             let models = self.ensure_catalog(false, None).await?;
             if models.len() == 1 {
@@ -1456,13 +1466,13 @@ impl RouterEngine {
                     .iter()
                     .filter(|m| {
                         let res = if column.contains('[') || table.trim().is_empty() {
-                            resolve_column_spec(m, column)
+                            resolve_column_spec_with_ont(m, column, ont.as_ref())
                         } else if table.contains('[') {
                             let (t, _) = split_table_column(table)
                                 .unwrap_or_else(|_| (table.to_string(), String::new()));
-                            resolve_schema_column(m, &t, column)
+                            resolve_schema_column_with_ont(m, &t, column, ont.as_ref())
                         } else {
-                            resolve_schema_column(m, table, column)
+                            resolve_schema_column_with_ont(m, table, column, ont.as_ref())
                         };
                         res.is_ok()
                     })
@@ -1490,15 +1500,15 @@ impl RouterEngine {
         };
         let cap = limit.clamp(1, 200);
 
-        // Pre-flight table/column validation + case canonicalization (< 0.1 ms, zero wasted Fabric HTTP calls)
-        // Also gracefully accepts Table[Column] in `column` or `table`, or bare unique column when `table` is empty.
+        // Pre-flight table/column validation + case/ontology canonicalization (< 0.1 ms, zero wasted Fabric HTTP calls)
+        // Also gracefully accepts Table[Column], Concept[Property], or bare concept/column when `table` is empty.
         let (canon_table, canon_col) = if column.contains('[') || table.trim().is_empty() {
-            resolve_column_spec(&schema, column)?
+            resolve_column_spec_with_ont(&schema, column, ont.as_ref())?
         } else if table.contains('[') {
             let (t, _) = split_table_column(table).unwrap_or_else(|_| (table.to_string(), String::new()));
-            resolve_schema_column(&schema, &t, column)?
+            resolve_schema_column_with_ont(&schema, &t, column, ont.as_ref())?
         } else {
-            resolve_schema_column(&schema, table, column)?
+            resolve_schema_column_with_ont(&schema, table, column, ont.as_ref())?
         };
         let is_bool_col = schema
             .columns
@@ -1782,6 +1792,7 @@ impl RouterEngine {
         let mut groups: std::collections::BTreeMap<String, Vec<(usize, SingleQuerySpec)>> =
             std::collections::BTreeMap::new();
         let mut singles: Vec<(usize, SingleQuerySpec)> = Vec::new();
+        let batch_ont = self.cached_ontology().await;
         for (idx, mut spec) in specs.into_iter().enumerate() {
             if spec.dax.is_none()
                 && !spec.measures.is_empty()
@@ -1800,20 +1811,20 @@ impl RouterEngine {
                     }
                     dedup_ci(&mut spec.measures);
                     for g in &mut spec.group_by {
-                        if let Ok((ct, cc)) = resolve_column_spec(schema, g) {
+                        if let Ok((ct, cc)) = resolve_column_spec_with_ont(schema, g, batch_ont.as_ref()) {
                             *g = format!("{ct}[{cc}]");
                         }
                     }
                     dedup_ci(&mut spec.group_by);
                     for f in &mut spec.filters {
-                        if let Ok((ct, cc)) = resolve_column_spec(schema, &f.column) {
+                        if let Ok((ct, cc)) = resolve_column_spec_with_ont(schema, &f.column, batch_ont.as_ref()) {
                             f.column = format!("{ct}[{cc}]");
                         }
                     }
                     if let Some(sb) = spec.sort_by.as_mut() {
                         if let Some(exact) = self.resolve_measure_name(schema, sb).await {
                             *sb = exact;
-                        } else if let Ok((ct, cc)) = resolve_column_spec(schema, sb) {
+                        } else if let Ok((ct, cc)) = resolve_column_spec_with_ont(schema, sb, batch_ont.as_ref()) {
                             *sb = format!("{ct}[{cc}]");
                         }
                     }
@@ -1902,7 +1913,7 @@ impl RouterEngine {
                     let all_filters_ok = spec
                         .filters
                         .iter()
-                        .all(|f| resolve_column_spec(schema, &f.column).is_ok());
+                        .all(|f| resolve_column_spec_with_ont(schema, &f.column, batch_ont.as_ref()).is_ok());
                     if all_measures_ok && all_filters_ok {
                         scalar_by_model
                             .entry(schema.model_id.clone())
@@ -2368,9 +2379,11 @@ impl RouterEngine {
             ));
         }
 
-        let (canon_table, canon_key) = resolve_schema_column(&src, &table_in, &key_in)?;
+        let cmf_ont = self.cached_ontology().await;
+        let (canon_table, canon_key) =
+            resolve_schema_column_with_ont(&src, &table_in, &key_in, cmf_ont.as_ref())?;
         let canon_parent = if let Some(pcol) = cmf.parent_column.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let (_, cp) = resolve_schema_column(&src, &canon_table, pcol)?;
+            let (_, cp) = resolve_schema_column_with_ont(&src, &canon_table, pcol, cmf_ont.as_ref())?;
             Some(cp)
         } else if cmf.start_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() {
             discover_parent_chains(std::slice::from_ref(&src))
@@ -2385,8 +2398,7 @@ impl RouterEngine {
         };
         let mut canon_filters = cmf.filters.clone();
         for f in &mut canon_filters {
-            let (ft, fc) = split_table_column(&f.column)?;
-            let (ct, cc) = resolve_schema_column(&src, &ft, &fc)?;
+            let (ct, cc) = resolve_column_spec_with_ont(&src, &f.column, cmf_ont.as_ref())?;
             f.column = format!("{ct}[{cc}]");
         }
 
@@ -2566,6 +2578,7 @@ impl RouterEngine {
         }
         let mut resolved_filters: Vec<Value> = Vec::new();
         let mut resolved_measures: Vec<Value> = Vec::new();
+        let mut resolved_columns: Vec<Value> = Vec::new();
         let (dax, statement) = if let Some(raw_dax) = spec.dax.as_deref() {
             if let Err(e) = validate_readonly_dax(raw_dax, &schema) {
                 return json!({
@@ -2633,12 +2646,20 @@ impl RouterEngine {
             // so SUMMARIZECOLUMNS never fails with HTTP 400 duplicate column name!
             dedup_ci(&mut spec.measures);
 
-            // Pre-flight validate & case-canonicalize group_by and filter columns (supports Table[Column]
-            // as well as unambiguous bare column or 'Table Column' shorthand) so fuzzy dim_cache lookups
-            // and DAX always match exact schema casing with 0 wasted Fabric HTTP calls
+            // Pre-flight validate & case/ontology-canonicalize group_by and filter columns (supports
+            // Table[Column], Concept[Property], Concept.Column, bare concept, or bare column) so fuzzy
+            // dim_cache lookups and DAX always match exact schema casing with 0 wasted Fabric HTTP calls.
+            let query_ont = self.cached_ontology().await;
             for g in &mut spec.group_by {
-                match resolve_column_spec(&schema, g) {
-                    Ok((ct, cc)) => *g = format!("{ct}[{cc}]"),
+                let raw_g = g.clone();
+                match resolve_column_spec_with_ont(&schema, &raw_g, query_ont.as_ref()) {
+                    Ok((ct, cc)) => {
+                        let canon = format!("{ct}[{cc}]");
+                        if resolve_column_spec(&schema, &raw_g).is_err() {
+                            resolved_columns.push(json!({ "from": raw_g, "to": canon }));
+                        }
+                        *g = canon;
+                    }
                     Err(e) => {
                         return json!({
                             "ok": false,
@@ -2651,8 +2672,15 @@ impl RouterEngine {
             }
             dedup_ci(&mut spec.group_by);
             for f in &mut spec.filters {
-                match resolve_column_spec(&schema, &f.column) {
-                    Ok((ct, cc)) => f.column = format!("{ct}[{cc}]"),
+                let raw_f = f.column.clone();
+                match resolve_column_spec_with_ont(&schema, &raw_f, query_ont.as_ref()) {
+                    Ok((ct, cc)) => {
+                        let canon = format!("{ct}[{cc}]");
+                        if resolve_column_spec(&schema, &raw_f).is_err() {
+                            resolved_columns.push(json!({ "from": raw_f, "to": canon }));
+                        }
+                        f.column = canon;
+                    }
                     Err(e) => {
                         return json!({
                             "ok": false,
@@ -2666,7 +2694,7 @@ impl RouterEngine {
             if let Some(sb) = spec.sort_by.as_mut() {
                 if let Some(exact) = self.resolve_measure_name(&schema, sb).await {
                     *sb = exact;
-                } else if let Ok((ct, cc)) = resolve_column_spec(&schema, sb) {
+                } else if let Ok((ct, cc)) = resolve_column_spec_with_ont(&schema, sb, query_ont.as_ref()) {
                     *sb = format!("{ct}[{cc}]");
                 }
             }
@@ -2914,6 +2942,9 @@ impl RouterEngine {
             if !resolved_measures.is_empty() {
                 resp["resolved_measures"] = json!(resolved_measures);
             }
+            if !resolved_columns.is_empty() {
+                resp["resolved_columns"] = json!(resolved_columns);
+            }
             if !warnings.is_empty() {
                 resp["warnings"] = json!(warnings);
             }
@@ -3103,6 +3134,9 @@ impl RouterEngine {
         }
         if !resolved_measures.is_empty() {
             resp["resolved_measures"] = json!(resolved_measures);
+        }
+        if !resolved_columns.is_empty() {
+            resp["resolved_columns"] = json!(resolved_columns);
         }
         if !warnings.is_empty() {
             resp["warnings"] = json!(warnings);
@@ -3309,13 +3343,14 @@ impl RouterEngine {
             })?
             .clone();
 
-        // Pre-flight validate & case-canonicalize filters, compare_filters, and decompose_by (0 wasted HTTP calls on typos)
+        // Pre-flight validate & case/ontology-canonicalize filters, compare_filters, and decompose_by (0 wasted HTTP calls on typos)
+        let explain_ont = self.cached_ontology().await;
         for f in filters.iter_mut().chain(compare_filters.iter_mut()) {
-            let (ct, cc) = resolve_column_spec(&schema, &f.column)?;
+            let (ct, cc) = resolve_column_spec_with_ont(&schema, &f.column, explain_ont.as_ref())?;
             f.column = format!("{ct}[{cc}]");
         }
         let canon_decompose = if let Some(col) = decompose_by.map(str::trim).filter(|s| !s.is_empty()) {
-            let (ct, cc) = resolve_column_spec(&schema, col)?;
+            let (ct, cc) = resolve_column_spec_with_ont(&schema, col, explain_ont.as_ref())?;
             Some(format!("{}[{}]", quote_table(&ct), cc))
         } else {
             None
@@ -6478,10 +6513,18 @@ fn dedup_ci(items: &mut Vec<String>) {
 /// Resolve `Table[Column]`, `'Table'[Column]`, `Table.Column`, `Table Column`, or an unambiguous
 /// bare column name (`Year` -> `Date[Year]`) against `schema`, preventing unnecessary `discover` turns.
 fn resolve_column_spec(schema: &ModelSchema, spec: &str) -> Result<(String, String)> {
+    resolve_column_spec_with_ont(schema, spec, None)
+}
+
+fn resolve_column_spec_with_ont(
+    schema: &ModelSchema,
+    spec: &str,
+    ont: Option<&VirtualOntology>,
+) -> Result<(String, String)> {
     let trimmed = spec.trim();
     if trimmed.contains('[') {
         let (t, c) = split_table_column(trimmed)?;
-        return resolve_schema_column(schema, &t, &c);
+        return resolve_schema_column_with_ont(schema, &t, &c, ont);
     }
     if schema.columns.is_empty() {
         bail!("Column '{spec}' must use Table[Column] format.");
@@ -6524,6 +6567,36 @@ fn resolve_column_spec(schema: &ModelSchema, spec: &str) -> Result<(String, Stri
             opts.join(", ")
         );
     }
+    // 3. Ontology-aware fallback: Concept.Property / Concept.Column, steward property, or bare concept
+    if let Some(o) = ont {
+        if let Some((left, right)) = trimmed.rsplit_once('.') {
+            if !left.trim().is_empty() && !right.trim().is_empty() {
+                match ontology::resolve_concept_column_on_model(
+                    o,
+                    &schema.model_id,
+                    Some(left.trim()),
+                    right.trim(),
+                ) {
+                    Ok(Some((ot, oc))) => {
+                        if let Ok(resolved) = resolve_schema_column(schema, &ot, &oc) {
+                            return Ok(resolved);
+                        }
+                    }
+                    Err(msg) => bail!("{msg}"),
+                    Ok(None) => {}
+                }
+            }
+        }
+        match ontology::resolve_concept_column_on_model(o, &schema.model_id, None, trimmed) {
+            Ok(Some((ot, oc))) => {
+                if let Ok(resolved) = resolve_schema_column(schema, &ot, &oc) {
+                    return Ok(resolved);
+                }
+            }
+            Err(msg) => bail!("{msg}"),
+            Ok(None) => {}
+        }
+    }
     let avail: Vec<String> = visible
         .iter()
         .map(|c| format!("{}[{}]", c.table, c.name))
@@ -6536,6 +6609,15 @@ fn resolve_column_spec(schema: &ModelSchema, spec: &str) -> Result<(String, Stri
 }
 
 fn resolve_schema_column(schema: &ModelSchema, table: &str, column: &str) -> Result<(String, String)> {
+    resolve_schema_column_with_ont(schema, table, column, None)
+}
+
+fn resolve_schema_column_with_ont(
+    schema: &ModelSchema,
+    table: &str,
+    column: &str,
+    ont: Option<&VirtualOntology>,
+) -> Result<(String, String)> {
     if schema.columns.is_empty() {
         return Ok((table.trim().to_string(), column.trim().to_string()));
     }
@@ -6545,6 +6627,26 @@ fn resolve_schema_column(schema: &ModelSchema, table: &str, column: &str) -> Res
         .find(|c| c.table.eq_ignore_ascii_case(table.trim()) && c.name.eq_ignore_ascii_case(column.trim()))
     {
         return Ok((cm.table.clone(), cm.name.clone()));
+    }
+    if let Some(o) = ont {
+        match ontology::resolve_concept_column_on_model(
+            o,
+            &schema.model_id,
+            Some(table.trim()),
+            column.trim(),
+        ) {
+            Ok(Some((ot, oc))) => {
+                if let Some(cm) = schema
+                    .columns
+                    .iter()
+                    .find(|c| c.table.eq_ignore_ascii_case(&ot) && c.name.eq_ignore_ascii_case(&oc))
+                {
+                    return Ok((cm.table.clone(), cm.name.clone()));
+                }
+            }
+            Err(msg) => bail!("{msg}"),
+            Ok(None) => {}
+        }
     }
     let table_cols: Vec<&str> = schema
         .columns
