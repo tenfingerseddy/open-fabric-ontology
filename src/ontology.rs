@@ -726,11 +726,46 @@ pub fn draft_from_models(
     let mut used_link_ids: HashSet<String> = HashSet::new();
 
     for key_col in shared_keys.keys() {
-        let concept_name = key_col
-            .trim_end_matches("Id")
-            .trim_end_matches("Key")
-            .trim_end_matches("Code");
-        let cname = if concept_name.is_empty() { key_col.as_str() } else { concept_name };
+        let lower_k = key_col.trim().to_lowercase();
+        let trimmed_k = key_col.trim();
+        let concept_raw = if lower_k.ends_with("_id") && trimmed_k.len() > 3 {
+            &trimmed_k[..trimmed_k.len() - 3]
+        } else if lower_k.ends_with("_key") && trimmed_k.len() > 4 {
+            &trimmed_k[..trimmed_k.len() - 4]
+        } else if lower_k.ends_with("_code") && trimmed_k.len() > 5 {
+            &trimmed_k[..trimmed_k.len() - 5]
+        } else if trimmed_k.ends_with("Id") && trimmed_k.len() > 2 {
+            &trimmed_k[..trimmed_k.len() - 2]
+        } else if trimmed_k.ends_with("Key") && trimmed_k.len() > 3 {
+            &trimmed_k[..trimmed_k.len() - 3]
+        } else if trimmed_k.ends_with("Code") && trimmed_k.len() > 4 {
+            &trimmed_k[..trimmed_k.len() - 4]
+        } else {
+            trimmed_k
+        }
+        .trim_end_matches('_')
+        .trim();
+        let cname_owned: String = if concept_raw.is_empty() {
+            trimmed_k.to_string()
+        } else {
+            concept_raw
+                .replace('_', " ")
+                .split_whitespace()
+                .map(|w| {
+                    if w.chars().all(|c| !c.is_uppercase()) {
+                        let mut chars = w.chars();
+                        match chars.next() {
+                            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                            None => String::new(),
+                        }
+                    } else {
+                        w.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let cname = cname_owned.as_str();
         let base_cid = format!("concept.{}", slug(cname));
         let mut cid = base_cid.clone();
         let mut c_seq = 2usize;
@@ -898,7 +933,45 @@ pub fn draft_from_models(
             bound_model_tables.insert((b.model_id.to_lowercase(), b.table.to_lowercase()));
         }
     }
-    let clean_table_concept_name = |raw: &str| -> String {
+    let detect_model_table_prefix = |m: &ModelSchema| -> Option<String> {
+        let mut names: Vec<String> = Vec::new();
+        for t in &m.tables {
+            let l = t.name.trim().to_lowercase();
+            if !l.is_empty()
+                && !l.starts_with("localdatetable_")
+                && !l.starts_with("datetabletemplate_")
+                && !l.starts_with('_')
+            {
+                names.push(l);
+            }
+        }
+        if names.len() < 3 {
+            return None;
+        }
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for n in &names {
+            let parts: Vec<&str> = n.split('_').filter(|p| !p.is_empty()).collect();
+            if parts.len() >= 2 {
+                let p1 = format!("{}_", parts[0]);
+                if p1.len() >= 3 && p1.len() <= 10 && n.len() > p1.len() + 1 {
+                    *counts.entry(p1).or_insert(0) += 1;
+                }
+            }
+            if parts.len() >= 3 {
+                let p2 = format!("{}_{}_", parts[0], parts[1]);
+                if p2.len() >= 5 && p2.len() <= 16 && n.len() > p2.len() + 1 {
+                    *counts.entry(p2).or_insert(0) += 1;
+                }
+            }
+        }
+        let min_hits = 3usize.max((names.len() * 6).div_ceil(10));
+        counts
+            .into_iter()
+            .filter(|(_, c)| *c >= min_hits)
+            .max_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.1.cmp(&b.1)))
+            .map(|(p, _)| p)
+    };
+    let clean_table_concept_name = |raw: &str, model_prefix: Option<&str>| -> String {
         let trimmed = raw.trim();
         let lower = trimmed.to_lowercase();
         let after_marker = ["_dim_", "_fact_", "_bridge_", "_lkp_", "_vw_", "_tbl_"]
@@ -909,30 +982,34 @@ pub fn draft_from_models(
         let stripped = if let Some(rest) = after_marker {
             rest
         } else {
-            trimmed
+            let without_model_prefix = model_prefix
+                .filter(|p| lower.starts_with(*p) && trimmed.len() > p.len() + 1)
+                .map(|p| &trimmed[p.len()..])
+                .unwrap_or(trimmed);
+            without_model_prefix
                 .strip_prefix("Dim_")
-                .or_else(|| trimmed.strip_prefix("dim_"))
-                .or_else(|| trimmed.strip_prefix("Dim "))
-                .or_else(|| trimmed.strip_prefix("Fact_"))
-                .or_else(|| trimmed.strip_prefix("fact_"))
-                .or_else(|| trimmed.strip_prefix("Fact "))
-                .or_else(|| trimmed.strip_prefix("Bridge_"))
-                .or_else(|| trimmed.strip_prefix("bridge_"))
-                .or_else(|| trimmed.strip_prefix("vw_"))
-                .or_else(|| trimmed.strip_prefix("VW_"))
-                .or_else(|| trimmed.strip_prefix("tbl_"))
-                .or_else(|| trimmed.strip_prefix("TBL_"))
+                .or_else(|| without_model_prefix.strip_prefix("dim_"))
+                .or_else(|| without_model_prefix.strip_prefix("Dim "))
+                .or_else(|| without_model_prefix.strip_prefix("Fact_"))
+                .or_else(|| without_model_prefix.strip_prefix("fact_"))
+                .or_else(|| without_model_prefix.strip_prefix("Fact "))
+                .or_else(|| without_model_prefix.strip_prefix("Bridge_"))
+                .or_else(|| without_model_prefix.strip_prefix("bridge_"))
+                .or_else(|| without_model_prefix.strip_prefix("vw_"))
+                .or_else(|| without_model_prefix.strip_prefix("VW_"))
+                .or_else(|| without_model_prefix.strip_prefix("tbl_"))
+                .or_else(|| without_model_prefix.strip_prefix("TBL_"))
                 .or_else(|| {
-                    trimmed
+                    without_model_prefix
                         .strip_prefix("Dim")
                         .filter(|rest| rest.chars().next().map(|c| c.is_uppercase()).unwrap_or(false))
                 })
                 .or_else(|| {
-                    trimmed
+                    without_model_prefix
                         .strip_prefix("Fact")
                         .filter(|rest| rest.chars().next().map(|c| c.is_uppercase()).unwrap_or(false))
                 })
-                .unwrap_or(trimmed)
+                .unwrap_or(without_model_prefix)
         }
         .trim();
         let cleaned = if stripped.is_empty() { trimmed } else { stripped };
@@ -978,8 +1055,24 @@ pub fn draft_from_models(
         label_column: Option<String>,
         parent_column: Option<String>,
     }
+    const MAX_FLAT_CONCEPTS_PER_MODEL: usize = 12;
+    let is_flat_utility_table = |raw: &str| -> bool {
+        let l = raw.trim().to_lowercase();
+        l.contains("telemetry")
+            || l.contains("local_vs_cloud")
+            || l.contains("benchmark")
+            || l.contains("audit_log")
+    };
     let mut star_groups: BTreeMap<String, Vec<StarTableEntry<'_>>> = BTreeMap::new();
     for m in live_models {
+        let model_prefix = detect_model_table_prefix(m);
+        let has_active_rels = m.relationships.iter().any(|r| {
+            r.is_active
+                && !r.from_table.trim().is_empty()
+                && !r.to_table.trim().is_empty()
+                && !(r.from_table.eq_ignore_ascii_case(&r.to_table)
+                    && r.from_column.eq_ignore_ascii_case(&r.to_column))
+        });
         let mut in_deg: HashMap<String, usize> = HashMap::new();
         let mut out_deg: HashMap<String, usize> = HashMap::new();
         let mut to_key_col: HashMap<String, String> = HashMap::new();
@@ -1027,9 +1120,54 @@ pub fn draft_from_models(
                 .then_with(|| b.1.cmp(&a.1))
                 .then_with(|| a.2.cmp(&b.2))
         });
+        if ranked_tables.is_empty() && !has_active_rels {
+            // Flat / Direct Lake models without explicit VertiPaq relationships: draft visible
+            // business tables (>= 2 visible non-RowNumber columns, skipping utility/telemetry tables).
+            let mut flat_candidates: Vec<(usize, usize, String, String)> = Vec::new();
+            let mut seen_flat: HashSet<String> = HashSet::new();
+            for t in &m.tables {
+                if t.is_hidden || is_technical_table(&t.name) || is_flat_utility_table(&t.name) {
+                    continue;
+                }
+                let tl = t.name.to_lowercase();
+                if !seen_flat.insert(tl.clone())
+                    || bound_model_tables.contains(&(m.model_id.to_lowercase(), tl.clone()))
+                {
+                    continue;
+                }
+                let vis_cols: Vec<&crate::fabric::ColumnMeta> = m
+                    .columns
+                    .iter()
+                    .filter(|c| {
+                        c.table.eq_ignore_ascii_case(&t.name)
+                            && !c.is_hidden
+                            && !c.name.starts_with("RowNumber-")
+                    })
+                    .collect();
+                if vis_cols.len() < 2 {
+                    continue;
+                }
+                let has_key_col = vis_cols.iter().any(|c| {
+                    let cl = c.name.to_lowercase();
+                    c.is_key || cl.ends_with("_id") || cl.ends_with("_key") || cl.ends_with("id") || cl.ends_with("key")
+                });
+                flat_candidates.push((usize::from(has_key_col), vis_cols.len(), tl, t.name.clone()));
+            }
+            flat_candidates.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            ranked_tables = flat_candidates.into_iter().take(MAX_FLAT_CONCEPTS_PER_MODEL).collect();
+        }
+        let max_for_model = if has_active_rels {
+            MAX_STAR_CONCEPTS_PER_MODEL
+        } else {
+            MAX_FLAT_CONCEPTS_PER_MODEL
+        };
         let mut drafted_tables = 0usize;
         for (_, _, tl, table) in ranked_tables {
-            if drafted_tables >= MAX_STAR_CONCEPTS_PER_MODEL {
+            if drafted_tables >= max_for_model {
                 break;
             }
             let table_cols: Vec<&crate::fabric::ColumnMeta> = m
@@ -1049,9 +1187,29 @@ pub fn draft_from_models(
             {
                 continue;
             }
+            let clean_name = clean_table_concept_name(&table, model_prefix.as_deref());
+            let clean_stem = clean_name.to_lowercase().trim_end_matches('s').to_string();
             let key_col_name = to_key_col
                 .get(&tl)
                 .cloned()
+                .or_else(|| {
+                    table_cols
+                        .iter()
+                        .find(|c| !c.is_hidden && c.is_key)
+                        .map(|c| c.name.clone())
+                })
+                .or_else(|| {
+                    table_cols
+                        .iter()
+                        .find(|c| {
+                            let cl = c.name.to_lowercase();
+                            !c.is_hidden
+                                && !clean_stem.is_empty()
+                                && (cl.ends_with("key") || cl.ends_with("id") || cl.ends_with("code"))
+                                && cl.starts_with(&clean_stem)
+                        })
+                        .map(|c| c.name.clone())
+                })
                 .or_else(|| {
                     table_cols
                         .iter()
@@ -1099,7 +1257,6 @@ pub fn draft_from_models(
                         && ch.key_column.eq_ignore_ascii_case(&key_col_name)
                 })
                 .map(|ch| ch.parent_column.clone());
-            let clean_name = clean_table_concept_name(&table);
             let cname_slug = slug(&clean_name);
             if cname_slug.is_empty() {
                 continue;
@@ -1121,7 +1278,11 @@ pub fn draft_from_models(
     for (cname_slug, entries) in star_groups {
         let display_name = entries[0].clean_name.clone();
         let base_cid = format!("concept.{cname_slug}");
-        if let Some(&existing_idx) = concept_idx_by_slug.get(&cname_slug) {
+        let singular_slug = cname_slug.strip_suffix('s').unwrap_or(&cname_slug);
+        if let Some(&existing_idx) = concept_idx_by_slug
+            .get(&cname_slug)
+            .or_else(|| (singular_slug.len() >= 3).then(|| concept_idx_by_slug.get(singular_slug)).flatten())
+        {
             if !is_steward_preserved(
                 &concepts_out[existing_idx].state,
                 concepts_out[existing_idx].locked,
@@ -1610,6 +1771,190 @@ pub fn draft_from_models(
                 provenance: prov.clone(),
             });
             drafted_for_model += 1;
+        }
+    }
+
+    // For relationship-free (Direct Lake / flat) models, infer steward-only intra-model key links
+    // when 2..=8 drafted concept tables share a typed key column (*_id, *_key, *_code), so entity
+    // maps and multi-hop graph paths work immediately without falsely claiming VertiPaq filter safety.
+    const MAX_INFERRED_FLAT_LINKS_PER_MODEL: usize = 24;
+    let concept_name_by_id: HashMap<String, String> = concepts_out
+        .iter()
+        .map(|c| (c.id.clone(), c.name.clone()))
+        .collect();
+    for m in live_models {
+        if m.relationships.iter().any(|r| r.is_active) {
+            continue;
+        }
+        let mut by_key: BTreeMap<String, Vec<(String, String, String, String)>> = BTreeMap::new();
+        for c in &m.columns {
+            if c.is_hidden || c.name.starts_with("RowNumber-") {
+                continue;
+            }
+            let cl = c.name.trim().to_lowercase();
+            let is_typed_key = cl.len() >= 4
+                && !matches!(cl.as_str(), "id" | "key" | "code" | "type_id")
+                && !cl.starts_with("stage_")
+                && !cl.starts_with("row_")
+                && (cl.ends_with("_id")
+                    || cl.ends_with("_key")
+                    || cl.ends_with("_code")
+                    || (cl.len() >= 5
+                        && (cl.ends_with("id") || cl.ends_with("key") || cl.ends_with("code"))));
+            if !is_typed_key {
+                continue;
+            }
+            let Some(cid) = find_table_concept(&m.model_id, &c.table, &c.name) else {
+                continue;
+            };
+            let entry = by_key.entry(cl).or_default();
+            if !entry.iter().any(|(t, _, _, _)| t.eq_ignore_ascii_case(&c.table)) {
+                entry.push((
+                    c.table.clone(),
+                    c.name.clone(),
+                    key_type_family(&c.data_type).to_string(),
+                    cid,
+                ));
+            }
+        }
+        let mut inferred_count = 0usize;
+        let mut seen_concept_pairs: HashSet<(String, String)> = HashSet::new();
+        for (key_l, tables) in by_key {
+            if inferred_count >= MAX_INFERRED_FLAT_LINKS_PER_MODEL
+                || tables.len() < 2
+                || tables.len() > 8
+            {
+                continue;
+            }
+            let stem = key_l
+                .trim_end_matches("_id")
+                .trim_end_matches("_key")
+                .trim_end_matches("_code")
+                .trim_end_matches("id")
+                .trim_end_matches("key")
+                .trim_end_matches("code")
+                .trim_end_matches('_');
+            let anchor_idx = tables
+                .iter()
+                .position(|(_, _, _, cid)| {
+                    let cname = concept_name_by_id
+                        .get(cid)
+                        .map(|s| s.to_lowercase())
+                        .unwrap_or_default();
+                    !stem.is_empty() && (cname.contains(stem) || stem.contains(cname.trim_end_matches('s')))
+                })
+                .unwrap_or(0);
+            let (anchor_tbl, anchor_col, anchor_fam, anchor_cid) = &tables[anchor_idx];
+            for (idx, (from_tbl, from_col, from_fam, from_cid)) in tables.iter().enumerate() {
+                if idx == anchor_idx || inferred_count >= MAX_INFERRED_FLAT_LINKS_PER_MODEL {
+                    continue;
+                }
+                if from_cid == anchor_cid || from_fam != anchor_fam {
+                    continue;
+                }
+                let pair_key = if from_cid <= anchor_cid {
+                    (from_cid.clone(), anchor_cid.clone())
+                } else {
+                    (anchor_cid.clone(), from_cid.clone())
+                };
+                if !seen_concept_pairs.insert(pair_key) {
+                    continue;
+                }
+                let edge_key = (
+                    m.model_id.to_lowercase(),
+                    from_tbl.to_lowercase(),
+                    from_col.to_lowercase(),
+                    anchor_tbl.to_lowercase(),
+                    anchor_col.to_lowercase(),
+                );
+                if !seen_intra_edges.insert(edge_key.clone()) {
+                    continue;
+                }
+                let base_lid = format!(
+                    "link.inferred.{}.{}.{}",
+                    slug(&m.model_id),
+                    slug(from_tbl),
+                    slug(anchor_tbl)
+                );
+                let mut lid = base_lid.clone();
+                let mut l_seq = 2usize;
+                while !used_link_ids.insert(lid.clone()) {
+                    lid = format!("{base_lid}_{l_seq}");
+                    l_seq += 1;
+                }
+                let prev_l = existing_links
+                    .get(lid.as_str())
+                    .copied()
+                    .or_else(|| existing_intra_by_edge.get(&edge_key).copied());
+                let to_name_l = concept_name_by_id
+                    .get(anchor_cid)
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_else(|| anchor_tbl.to_lowercase());
+                let (pred, inv) = if to_name_l.contains("employee") || to_name_l.contains("people") {
+                    ("belongs_to", "has")
+                } else if to_name_l.contains("branch") || to_name_l.contains("store") || to_name_l.contains("division") {
+                    ("located_at", "hosts")
+                } else if to_name_l.contains("broker") || to_name_l.contains("customer") || to_name_l.contains("account") || to_name_l.contains("entit") {
+                    ("belongs_to", "has")
+                } else {
+                    ("relates_to", "relates_to")
+                };
+                let desc = format!(
+                    "Inferred shared-key link on {} between {} and {} (no active VertiPaq relationship; steward review recommended).",
+                    from_col,
+                    concept_name_by_id.get(from_cid).map(String::as_str).unwrap_or(from_tbl),
+                    concept_name_by_id.get(anchor_cid).map(String::as_str).unwrap_or(anchor_tbl)
+                );
+                links_out.push(OntologyLink {
+                    id: lid,
+                    concept_id: from_cid.clone(),
+                    namespace: prev_l.and_then(|p| p.namespace.clone()),
+                    predicate: prev_l
+                        .and_then(|p| p.predicate.clone())
+                        .or_else(|| Some(pred.to_string())),
+                    inverse_predicate: prev_l
+                        .and_then(|p| p.inverse_predicate.clone())
+                        .or_else(|| Some(inv.to_string())),
+                    from_concept_id: prev_l
+                        .and_then(|p| p.from_concept_id.clone())
+                        .or_else(|| Some(from_cid.clone())),
+                    to_concept_id: prev_l
+                        .and_then(|p| p.to_concept_id.clone())
+                        .or_else(|| Some(anchor_cid.clone())),
+                    scope: Some("intra_model".into()),
+                    join_table_free: true,
+                    description: prev_l
+                        .filter(|p| !p.description.trim().is_empty())
+                        .map(|p| p.description.clone())
+                        .unwrap_or(desc),
+                    from: ColumnRef {
+                        model_id: m.model_id.clone(),
+                        table: from_tbl.clone(),
+                        column: from_col.clone(),
+                    },
+                    to: ColumnRef {
+                        model_id: m.model_id.clone(),
+                        table: anchor_tbl.clone(),
+                        column: anchor_col.clone(),
+                    },
+                    cardinality: "N:1".into(),
+                    join_safety: "steward_only".into(),
+                    xref: None,
+                    grain_rule: None,
+                    verification: LinkVerification {
+                        overlap_pct: 0.0,
+                        from_unique_pct: 0.0,
+                        to_unique_pct: 0.0,
+                        null_key_pct: 0.0,
+                        coincidence_passed: false,
+                        verified_at: now.clone(),
+                    },
+                    state: "auto".into(),
+                    locked: false,
+                    provenance: prov.clone(),
+                });
+                inferred_count += 1;
+            }
         }
     }
 

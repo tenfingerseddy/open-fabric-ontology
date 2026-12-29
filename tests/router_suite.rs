@@ -11126,3 +11126,146 @@ fn check_53_enterprise_prefixed_star_schema_and_conformed_cross_model_links() {
     );
     assert_eq!(path["hops"], 2, "53d: expected 2-hop cross-model path: {path}");
 }
+
+#[test]
+fn check_54_flat_direct_lake_models_prefix_stripping_and_steward_only_key_links() {
+    use open_fabric_ontology::fabric::{ColumnMeta, ModelSchema, RelationshipMeta, TableMeta};
+    use open_fabric_ontology::ontology::OntologyGraph;
+
+    let tbl = |name: &str| TableMeta {
+        name: name.into(),
+        description: String::new(),
+        is_hidden: false,
+    };
+    let col = |table: &str, name: &str, data_type: &str| ColumnMeta {
+        table: table.into(),
+        name: name.into(),
+        data_type: data_type.into(),
+        is_hidden: false,
+        is_key: false,
+        description: String::new(),
+    };
+
+    // Relationship-free Direct Lake model with common prefix `ops_` and utility telemetry table
+    let ops_flat = ModelSchema {
+        workspace_id: "ws-dl".into(),
+        workspace_name: "Direct Lake Showcase".into(),
+        model_id: "m-ops-flat".into(),
+        model_name: "SM_OpsCommand_LocalAI".into(),
+        refresh_gen: "2026-12-29T00:00:00Z".into(),
+        tables: vec![
+            tbl("ops_branches"),
+            tbl("ops_forecasts"),
+            tbl("ops_guardrails"),
+            tbl("ops_pipeline_telemetry"),
+        ],
+        columns: vec![
+            col("ops_branches", "branch_id", "String"),
+            col("ops_branches", "branch_name", "String"),
+            col("ops_branches", "state", "String"),
+            col("ops_forecasts", "branch_id", "String"),
+            col("ops_forecasts", "horizon_week", "Int64"),
+            col("ops_guardrails", "branch_id", "String"),
+            col("ops_guardrails", "guardrail_code", "String"),
+            col("ops_pipeline_telemetry", "stage_order", "Int64"),
+            col("ops_pipeline_telemetry", "latency_ms", "Double"),
+        ],
+        measures: vec![],
+        relationships: vec![],
+    };
+
+    // Second relationship-free model `exp_` that shares Employees with a star-schema Expenses model
+    let exp_flat = ModelSchema {
+        workspace_id: "ws-dl".into(),
+        workspace_name: "Direct Lake Showcase".into(),
+        model_id: "m-exp-flat".into(),
+        model_name: "SM_Expense_LocalAI".into(),
+        refresh_gen: "2026-12-29T00:00:00Z".into(),
+        tables: vec![
+            tbl("exp_employees"),
+            tbl("exp_allocations"),
+            tbl("exp_divisions"),
+            tbl("exp_local_vs_cloud"),
+        ],
+        columns: vec![
+            col("exp_employees", "employee_id", "String"),
+            col("exp_employees", "employee_name", "String"),
+            col("exp_allocations", "allocation_key", "String"),
+            col("exp_allocations", "employee_id", "String"),
+            col("exp_divisions", "division", "String"),
+            col("exp_divisions", "total_spend", "Double"),
+            col("exp_local_vs_cloud", "dimension", "String"),
+            col("exp_local_vs_cloud", "advantage", "String"),
+        ],
+        measures: vec![],
+        relationships: vec![],
+    };
+
+    // Star-schema model with Employees + active relationship
+    let exp_star = ModelSchema {
+        workspace_id: "ws-dl".into(),
+        workspace_name: "Direct Lake Showcase".into(),
+        model_id: "m-exp-star".into(),
+        model_name: "SM_Expenses_Demo".into(),
+        refresh_gen: "2026-12-29T00:00:00Z".into(),
+        tables: vec![tbl("Employees"), tbl("Expense Allocations")],
+        columns: vec![
+            col("Employees", "employee_id", "String"),
+            col("Employees", "Employee Name", "String"),
+            col("Expense Allocations", "employee_id", "String"),
+            col("Expense Allocations", "Amount", "Double"),
+        ],
+        measures: vec![],
+        relationships: vec![RelationshipMeta {
+            from_table: "Expense Allocations".into(),
+            from_column: "employee_id".into(),
+            to_table: "Employees".into(),
+            to_column: "employee_id".into(),
+            is_active: true,
+            cross_filtering: "OneDirection".into(),
+        }],
+    };
+
+    let (ont, _gaps) = draft_from_models(&[ops_flat, exp_flat, exp_star], None);
+    let val = validate_ontology(&ont);
+    assert!(val.ok, "54a: flat Direct Lake + star-schema draft validates cleanly: {:?}", val.errors);
+
+    // 54a: Shared per-model prefixes (ops_, exp_) stripped cleanly; snake_case employee_id normalized to Employee; utility tables skipped
+    let cnames: Vec<&str> = ont.concepts.iter().map(|c| c.name.as_str()).collect();
+    for expected in ["Branches", "Forecasts", "Guardrails", "Employee", "Allocations", "Divisions"] {
+        assert!(cnames.contains(&expected), "54a: expected clean concept '{expected}' in {:?}", cnames);
+    }
+    assert!(
+        !cnames.iter().any(|n| n.to_lowercase().contains("telemetry") || n.to_lowercase().contains("local vs cloud") || n == &"employee_id"),
+        "54a: pipeline telemetry, comparison tables, and raw snake_case keys must be cleaned/skipped: {:?}",
+        cnames
+    );
+
+    // 54b: Relationship-free exp_employees conforms automatically with star-schema Employees under Employee!
+    let emp = ont.concepts.iter().find(|c| c.name == "Employee").unwrap();
+    assert_eq!(emp.bindings.len(), 2, "54b: Employee must span both m-exp-flat and m-exp-star: {:?}", emp.bindings);
+    assert!(
+        emp.synonyms.iter().any(|s| s == "exp_employees") && emp.synonyms.iter().any(|s| s == "employee_id"),
+        "54b: raw table and key names preserved as synonyms: {:?}",
+        emp.synonyms
+    );
+
+    // 54c: Inferred intra-model key links on relationship-free ops model are strictly steward_only & join_table_free
+    let ops_links: Vec<_> = ont
+        .links
+        .iter()
+        .filter(|l| l.from.model_id == "m-ops-flat" && l.to.model_id == "m-ops-flat")
+        .collect();
+    assert_eq!(ops_links.len(), 2, "54c: expected 2 inferred branch_id links in m-ops-flat: {:?}", ops_links);
+    assert!(
+        ops_links.iter().all(|l| l.join_safety == "steward_only" && l.join_table_free),
+        "54c: inferred links without active VertiPaq relationships MUST be steward_only: {:?}",
+        ops_links
+    );
+
+    // 54d: Multi-hop graph path works immediately across inferred flat-model links (Forecasts -> Branches <- Guardrails)
+    let graph = OntologyGraph::build(&ont);
+    let path = graph.shortest_path(&ont, "Forecasts", "Guardrails", 4);
+    assert_eq!(path["reachable"], true, "54d: Forecasts -> Branches <- Guardrails path must exist: {path}");
+    assert_eq!(path["hops"], 2, "54d: expected 2-hop path via Branches: {path}");
+}

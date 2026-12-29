@@ -1,6 +1,6 @@
 [package]
 name = "open-fabric-ontology"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2021"
 license = "MIT"
 description = "Open portable OneLake ontology + blazing-fast single-binary Rust MCP server across live Microsoft Fabric Semantic Models"
